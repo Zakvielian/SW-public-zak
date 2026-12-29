@@ -1,0 +1,391 @@
+# Per-biome tiles, water overlays, and allowed spawnable environment objects.
+# Add, remove, or tune any entities in features[] purely in YAML without C# edits!
+
+# --- Ocean, Freshwater & Unified Beaches ---
+
+- type: medievalWorldGenBiome
+  id: BiomeDeepOcean
+  tile: Space
+  isWater: true
+  temperatureBand: Normal
+  features: []
+
+- type: medievalWorldGenBiome
+  id: BiomeRiver
+  tile: FloorDesert
+  waterEntity: FloorWaterEntity
+  deepWaterTile: InvisibleFloorSpace
+  deepWaterEntity: MedievalWaterDeepDarkEntity
+  isWater: true
+  temperatureBand: Normal
+  features: []
+
+- type: medievalWorldGenBiome
+  id: BiomeLake
+  tile: FloorDesert
+  waterEntity: FloorWaterEntity
+  deepWaterTile: InvisibleFloorSpace
+  deepWaterEntity: MedievalWaterDeepDarkEntity
+  isWater: true
+  temperatureBand: Normal
+  features: []
+
+# Normal (warm/temperate) sandy beach containing all coastal water transition layers.
+- type: medievalWorldGenBiome
+  id: BiomeBeach
+  tile: FloorDesert2
+  variantTile: FloorDesert3
+  variantChance: 0.35
+  isWater: false
+  temperatureBand: Normal
+  beachLayers:
+    shallowRiverTile: FloorDesert
+    shallowRiverEntity: FloorWaterEntity
+    deepWaterTile: InvisibleFloorSpace
+    deepWaterEntity: MedievalWaterDeepDarkEntity
+    shallowsWaterTile: InvisibleFloorSpace
+    shallowsWaterEntity: MedievalWaterDeepDarkEntity
+    shallowsEmptyTile: InvisibleFloorSpace
+  features:
+  - id: beach_rocks
+    prototypes:
+    - MedievalDecorMediumRock1
+    - MedievalDecorMediumRock2
+    chance: 0.12
+    cellSize: 4
+    blocksSpawn: true
+    randomRotation: true
+    salt: 1
+
+# Rocky beach for cold biomes (VeryCold / Cold): uses FloorCave instead of sand!
+- type: medievalWorldGenBiome
+  id: BiomeRockyBeach
+  tile: FloorCave
+  isWater: false
+  temperatureBand: Cold
+  beachLayers:
+    shallowRiverTile: FloorDesert
+    shallowRiverEntity: FloorWaterEntity
+    deepWaterTile: InvisibleFloorSpace
+    deepWaterEntity: MedievalWaterDeepDarkEntity
+    shallowsWaterTile: InvisibleFloorSpace
+    shallowsWaterEntity: MedievalWaterDeepDarkEntity
+    shallowsEmptyTile: InvisibleFloorSpace
+  features:
+  - id: rocky_beach_rocks
+    prototypes:
+    - MedievalDecorMediumRock1
+    - MedievalDecorMediumRock2
+    - MedievalDecorBigRock1
+    chance: 0.22
+    cellSize: 4
+    blocksSpawn: true
+    randomRotation: true
+    salt: 1
+
+# --- VeryCold Band (snow & frozen lands) ---
+
+- type: medievalWorldGenBiome
+  id: BiomeSnow
+  tile: FloorSnow
+  variantTile: FloorIce
+  variantChance: 0.18
+  temperatureBand: VeryCold
+  features:
+  - id: snow_rocks
+    prototypes:
+    - MedievalDecorMediumRock1
+    - MedievalDecorMediumRock2
+    - MedievalDecorBigRock1
+    chance: 0.25
+    cellSize: 4
+    blocksSpawn: true
+    randomRotation: true
+    salt: 1
+  - id: winter_bushes
+    prototypes:
+    - MedievalGrassBushWinter
+    chance: 0.035
+    cellSize: 1
+    blocksSpawn: false
+    randomRotation: true
+    salt: 2
+
+# --- Cold Band (transition buffer between Snow and Normal) ---
+
+- type: medievalWorldGenBiome
+  id: BiomeTundra
+  tile: FloorPlanetGrass
+  variantTile: FloorSnow
+  variantChance: 0.22
+  temperatureBand: Cold
+  features:
+  - id: tundra_rocks
+    prototypes:
+    - MedievalDecorMediumRock1
+    - MedievalDecorMediumRock2
+    - MedievalDecorMediumRock3
+    chance: 0.28
+    cellSize: 4
+    blocksSpawn: true
+    randomRotation: true
+    salt: 1
+  - id: tundra_bushes
+    prototypes:
+    - MedievalGrassBushWinter
+    chance: 0.03
+    cellSize: 1
+    blocksSpawn: false
+    randomRotation: true
+    salt: 2
+
+- type: medievalWorldGenBiome
+  id: BiomeTaiga
+  tile: FloorPlanetGrassAutumn
+  variantTile: MedievalFloorPlanetGrass1Autumn
+  variantChance: 0.35
+  temperatureBand: Cold
+  features:
+  - id: taiga_trees
+    prototypes:
+    - MedievalFloraTreeAutumn01
+    - MedievalFloraTreeAutumn02
+    - MedievalFloraTreeAutumn03
+    - MedievalFloraTreeAutumnLarge01
+    chance: 0.38
+    cellSize: 3
+    blocksSpawn: true
+    randomRotation: true
+    salt: 1
+  - id: taiga_rocks
+    prototypes:
+    - MedievalDecorMediumRock1
+    - MedievalDecorMediumRock2
+    chance: 0.14
+    cellSize: 4
+    blocksSpawn: true
+    randomRotation: true
+    salt: 2
+  - id: taiga_bushes
+    prototypes:
+    - MedievalGrassBushAutumn
+    - MedievalGrassBushWinter
+    chance: 0.025
+    cellSize: 1
+    blocksSpawn: false
+    randomRotation: true
+    salt: 3
+
+# --- Normal Band (temperate heartland) ---
+
+- type: medievalWorldGenBiome
+  id: BiomePlains
+  tile: FloorPlanetGrass
+  variantTile: MedievalFloorPlanetGrass1
+  variantChance: 0.35
+  temperatureBand: Normal
+  features:
+  - id: plains_trees
+    prototypes:
+    - MedievalFloraTree01
+    - MedievalFloraTree02
+    - MedievalFloraTree03
+    chance: 0.18
+    cellSize: 5
+    blocksSpawn: true
+    randomRotation: true
+    salt: 1
+  - id: plains_bushes
+    prototypes:
+    - MedievalGrassBush
+    chance: 0.025
+    cellSize: 1
+    blocksSpawn: false
+    randomRotation: true
+    salt: 2
+
+- type: medievalWorldGenBiome
+  id: BiomeForest
+  tile: MedievalFloorPlanetGrass2
+  variantTile: FloorPlanetGrass
+  variantChance: 0.25
+  temperatureBand: Normal
+  features:
+  - id: forest_trees
+    prototypes:
+    - MedievalFloraTree01
+    - MedievalFloraTree02
+    - MedievalFloraTree03
+    - MedievalFloraTree04
+    - MedievalFloraTreeLarge01
+    chance: 0.52
+    cellSize: 3
+    blocksSpawn: true
+    randomRotation: true
+    salt: 1
+  - id: forest_bushes
+    prototypes:
+    - MedievalGrassBush
+    chance: 0.03
+    cellSize: 1
+    blocksSpawn: false
+    randomRotation: true
+    salt: 2
+
+- type: medievalWorldGenBiome
+  id: BiomeSwamp
+  tile: FloorGrassDark
+  variantTile: FloorPlanetDirt
+  variantChance: 0.20
+  temperatureBand: Normal
+  features:
+  - id: swamp_trees
+    prototypes:
+    - MedievalFloraTree05
+    - MedievalFloraTree06
+    - MedievalMushroomTree11
+    chance: 0.28
+    cellSize: 4
+    blocksSpawn: true
+    randomRotation: true
+    salt: 1
+  - id: swamp_bushes
+    prototypes:
+    - MedievalGrassBush
+    chance: 0.04
+    cellSize: 1
+    blocksSpawn: false
+    randomRotation: true
+    salt: 2
+
+- type: medievalWorldGenBiome
+  id: BiomeHills
+  tile: FloorPlanetDirt
+  variantTile: FloorDirt
+  variantChance: 0.30
+  temperatureBand: Normal
+  features:
+  - id: hill_rocks
+    prototypes:
+    - MedievalDecorMediumRock1
+    - MedievalDecorMediumRock2
+    - MedievalDecorMediumRock3
+    - MedievalDecorBigRock1
+    chance: 0.24
+    cellSize: 3
+    blocksSpawn: true
+    randomRotation: true
+    salt: 1
+  - id: hill_trees
+    prototypes:
+    - MedievalFloraTree01
+    - MedievalFloraTree02
+    chance: 0.14
+    cellSize: 4
+    blocksSpawn: true
+    randomRotation: true
+    salt: 2
+
+- type: medievalWorldGenBiome
+  id: BiomeMountain
+  tile: MedievalFloorStone1
+  variantTile: MedievalFloorStone2
+  variantChance: 0.35
+  temperatureBand: Normal
+  features:
+  - id: mountain_rocks
+    prototypes:
+    - MedievalDecorBigRock1
+    - MedievalDecorBigRock2
+    - MedievalDecorBigRock3
+    - MedievalDecorMediumRock1
+    chance: 0.30
+    cellSize: 2
+    blocksSpawn: true
+    randomRotation: true
+    salt: 1
+
+# --- Warm Band (transition buffer between Normal and Desert) ---
+
+- type: medievalWorldGenBiome
+  id: BiomeSavanna
+  tile: FloorPlanetGrassAutumn
+  variantTile: FloorDesert
+  variantChance: 0.25
+  temperatureBand: Warm
+  features:
+  - id: savanna_trees
+    prototypes:
+    - MedievalFloraTreeAutumn01
+    - MedievalFloraTreeAutumn04
+    chance: 0.16
+    cellSize: 5
+    blocksSpawn: true
+    randomRotation: true
+    salt: 1
+  - id: savanna_bushes
+    prototypes:
+    - MedievalGrassBushAutumn
+    chance: 0.025
+    cellSize: 1
+    blocksSpawn: false
+    randomRotation: true
+    salt: 2
+
+- type: medievalWorldGenBiome
+  id: BiomeBadlands
+  tile: MedievalFloorSandStone1
+  variantTile: FloorPlanetDirt
+  variantChance: 0.35
+  temperatureBand: Warm
+  features:
+  - id: badlands_rocks
+    prototypes:
+    - MedievalDecorBigRock1
+    - MedievalDecorMediumRock2
+    - MedievalDecorMediumRock3
+    chance: 0.26
+    cellSize: 3
+    blocksSpawn: true
+    randomRotation: true
+    salt: 1
+  - id: badlands_cacti
+    prototypes:
+    - MedievalFloraTreeCactus1
+    - MedievalFloraTreeCactus2
+    chance: 0.10
+    cellSize: 5
+    blocksSpawn: true
+    randomRotation: true
+    salt: 2
+
+# --- VeryWarm Band (hot desert — separated from Snow by Cold, Normal, Warm) ---
+
+- type: medievalWorldGenBiome
+  id: BiomeDesert
+  tile: FloorDesert
+  variantTile: FloorDesert2
+  variantChance: 0.40
+  temperatureBand: VeryWarm
+  features:
+  - id: desert_cacti
+    prototypes:
+    - MedievalFloraTreeCactus1
+    - MedievalFloraTreeCactus2
+    - MedievalFloraTreeCactus3
+    - MedievalFloraTreeCactus4
+    - MedievalFloraTreeCactus5
+    chance: 0.18
+    cellSize: 4
+    blocksSpawn: true
+    randomRotation: true
+    salt: 1
+  - id: desert_rocks
+    prototypes:
+    - MedievalDecorMediumRock1
+    - MedievalDecorMediumRock2
+    chance: 0.10
+    cellSize: 5
+    blocksSpawn: true
+    randomRotation: true
+    salt: 2

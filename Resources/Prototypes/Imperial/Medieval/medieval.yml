@@ -4135,14 +4135,14 @@
   components:
   - type: MedievalNotAllowDash
   - type: IconSmooth
-    key: waterdeep
+    key: water
     base: water
   - type: Transform
     anchored: true
   - type: Clickable
   - type: Sprite
     sprite: Imperial/Medieval/Tiles/Planet/water_new.rsi
-    drawdepth: Overdoors
+    drawdepth: BelowFloor
     #layers:
     #  - state: full
   - type: MovementSpeedModifier

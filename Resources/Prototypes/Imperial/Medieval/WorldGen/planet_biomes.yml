@@ -1,0 +1,8 @@
+# Empty planet template for MedievalImperial seamless worlds & ships.
+# Use with: planet <mapId> MedievalEmptyPlanet
+# Grants planet gravity, atmosphere, daylight/sun shadows, and roof component
+# while spawning zero tiles, decals, or entities (empty space everywhere so
+# mappers, ships, and MedievalWorldGen/Chunking have full control).
+- type: biomeTemplate
+  id: MedievalEmptyPlanet
+  layers: []

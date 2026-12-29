@@ -1,0 +1,136 @@
+- type: medievalWorldGenConfig
+  id: MedievalDefaultWorldGen
+
+  # Strict outer island radius (orange debug ring).
+  # Land, beach, AND all coastal water bands ALWAYS stay strictly inside this circle!
+  islandRadius: 768
+  islandCoastWidth: 120
+  continentEllipticity: 0.12
+  continentPeninsulaStrength: 0.14
+  continentBayDepth: 0.10
+  continentDetailAmplitude: 0.05
+  islandWarpAmplitude: 140
+  islandWarpFrequency: 0.0022
+  coastBandNoiseFrequency: 0.03
+
+  # Exact layered continent coastline transition (all widths in tiles):
+  # 1) Dry beach (sand on normal/warm, FloorCave on cold): 3..7 tiles inward from shoreline
+  # 2) River water (FloorWaterEntity) over sand (FloorDesert): 2..3 tiles outward from shoreline
+  # 3) Deep water (MedievalWaterDeepDarkEntity) over InvisibleFloorSpace: 1 tile
+  # 4) Deep water over InvisibleFloorSpace: 2 tiles
+  # 5) Empty shallow InvisibleFloorSpace (no water entity, outermost edge): 1 tile
+  # 6) Open sea (pure Space, 0 water entities)
+  beachMinTiles: 3
+  beachMaxTiles: 7
+  coastSandWaterMinTiles: 2
+  coastSandWaterMaxTiles: 3
+  coastDeepSeabedTiles: 1
+  coastShallowsWaterTiles: 2
+  coastShallowsEmptyTiles: 1
+
+  # River beach & depth transition:
+  # - River beach: 1..2 tiles (sand on normal/warm, FloorCave on cold)
+  # - Shallow river edge (FloorWaterEntity): 2..3 tiles from bank
+  # - Deeper center uses MedievalWaterDeepDarkEntity (and exits cleanly through continent beach)
+  riverBeachMinTiles: 1
+  riverBeachMaxTiles: 2
+  riverShallowMinTiles: 2
+  riverShallowMaxTiles: 3
+
+  # Lake beach & depth transition (separate settings, copied from river defaults):
+  lakeBeachMinTiles: 1
+  lakeBeachMaxTiles: 2
+  lakeShallowMinTiles: 2
+  lakeShallowMaxTiles: 3
+
+  # Biome region size limits (jittered Voronoi regions prevent tiny isolated biome specks)
+  biomeMinSizeTiles: 48
+  biomeMaxSizeTiles: 160
+
+  # Smooth biome border diffusion (0 radius or 0 strength = crisp border)
+  biomeDiffusionRadiusTiles: 14
+  biomeDiffusionStrength: 0.85
+  biomeDiffusionNoiseFrequency: 0.18
+
+  # Multi-noise layers & 5 temperature bands (VeryCold -> Cold -> Normal -> Warm -> VeryWarm)
+  continentalFrequency: 0.0022
+  elevationFrequency: 0.0045
+  elevationOctaves: 4
+  temperatureFrequency: 0.0011
+  humidityFrequency: 0.0018
+
+  tempVeryColdMax: -0.58
+  tempColdMax: -0.18
+  tempNormalMax: 0.22
+  tempWarmMax: 0.58
+
+  hillsThreshold: 0.36
+  mountainThreshold: 0.64
+
+  # Rivers & Lakes
+  enableRivers: true
+  enableAuthoredRivers: true
+  enableProceduralRiverCapture: true
+  proceduralRiverCount: 3
+  riverMinWidth: 6
+  riverMaxWidth: 14
+  riverMeanderStrength: 1.0
+  riverStaticChunkPadding: 3
+  riverFrequency: 0.0028
+  riverRidgeThreshold: 0.945
+
+  enableLakes: true
+  lakeFrequency: 0.0055
+  lakeNoiseThreshold: -0.34
+  lakeMaxElevation: 0.22
+
+  # Organic MST road network connecting static hubs + auto bridges over water
+  enableRoads: true
+  enableBridges: true
+  roadWidth: 3.2
+  bridgeWidth: 3.6
+  roadWarpAmplitude: 18
+  roadWarpFrequency: 0.015
+  generateDefaultRoadLoop: true
+  roadTile: FloorDirt
+  roadEdgeTile: MedievalFloorStone2
+  bridgeMinSpacingChunks: 4
+  bridgeAvgSpacingChunks: 8
+  bridgeMaxSpacingChunks: 12
+  bridgeMaxSpanTiles: 28
+  bridgeCurvatureTiles: 1.5
+  stoneBridgeChance: 0.5
+  woodBridgeTile: FloorWoodLarge
+  woodBridgeRailing: WoodRailingScarlatto
+  woodBridgeOuterCornerRailing: WoodRailingCornerScarlatto
+  woodBridgeCornerRailing: WoodRailingCornerSmallScarlatto
+  stoneBridgeTile: MedievalFloorStone1
+  stoneBridgeRailing: StoneRailingScarlatto
+  stoneBridgeOuterCornerRailing: StoneRailingCornerScarlatto
+  stoneBridgeCornerRailing: StoneRailingCornerSmallScarlatto
+  bridgeRailingUnderlayEntity: FloorWaterFakeEntity
+  bridgeWaterEdgeTile: FloorSandDesert
+
+  # Per-biome YAML definitions (edit biomes.yml to customize tiles, water, and allowed objects)
+  enableFeatures: true
+  biomes:
+    DeepOcean: BiomeDeepOcean
+    Beach: BiomeBeach
+    RockyBeach: BiomeRockyBeach
+    River: BiomeRiver
+    Lake: BiomeLake
+    Snow: BiomeSnow
+    Tundra: BiomeTundra
+    Taiga: BiomeTaiga
+    Plains: BiomePlains
+    Forest: BiomeForest
+    Swamp: BiomeSwamp
+    Hills: BiomeHills
+    Mountain: BiomeMountain
+    Savanna: BiomeSavanna
+    Badlands: BiomeBadlands
+    Desert: BiomeDesert
+
+  # Optional .yml structure presets (see poi_presets.yml)
+  fixedPois: []
+  randomPois: []

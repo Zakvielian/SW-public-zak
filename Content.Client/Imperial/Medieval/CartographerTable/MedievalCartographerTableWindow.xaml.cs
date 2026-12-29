@@ -18,4 +18,9 @@ public sealed partial class MedievalCartographerTableWindow : FancyWindow
     {
         RadarScreen.UpdateState(state);
     }
+
+    public void UpdateSilhouettes(List<CartographerGridSilhouetteData> silhouettes)
+    {
+        RadarScreen.UpdateSilhouettes(silhouettes);
+    }
 }

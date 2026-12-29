@@ -1,5 +1,6 @@
 using Content.Server.Atmos.Components;
 using Content.Server.Shuttles.Systems;
+using Content.Shared.Imperial.Medieval.WorldGen;
 using Robust.Shared.Map.Components;
 using Robust.Shared.Physics.Events;
 
@@ -23,6 +24,13 @@ public sealed class AutomaticAtmosSystem : EntitySystem
     {
         if (_atmosphereSystem.HasAtmosphere(ent))
             return;
+
+        if (Transform(ent).MapUid is { } mapUid &&
+            TryComp<MedievalSpaceWorldComponent>(mapUid, out var spaceWorld) &&
+            spaceWorld.DisableWorldGridAtmosSimulation)
+        {
+            return;
+        }
 
         // We can't actually count how many tiles there are efficiently, so instead estimate with the mass.
         if (ev.NewMass / ShuttleSystem.TileDensityMultiplier >= 7.0f)

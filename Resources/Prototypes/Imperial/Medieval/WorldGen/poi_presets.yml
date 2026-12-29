@@ -1,0 +1,44 @@
+# Example POI / structure preset definitions for MedievalWorldGen.
+# Copy & uncomment entries once your mappers save .yml grids/maps under /Maps/...
+#
+# - type: medievalPoiPreset
+#   id: MedievalCityExample
+#   mapPath: /Maps/Imperial/Medieval/Cities/city_example.yml
+#   markAsStatic: true
+#   registerAsRoadHub: true
+#   roadGateOffsets:
+#   - 0, 150
+#   - 150, 0
+#   riverExclusionPadding: 16
+#   allowedBiomes: []
+#   allowWater: false
+#   allowRandomRotation: false
+#   minSpacing: 320
+#   footprintRadius: 150
+#
+# - type: medievalPoiPreset
+#   id: MedievalWatchtowerExample
+#   mapPath: /Maps/Imperial/Medieval/Structures/watchtower.yml
+#   markAsStatic: true
+#   registerAsRoadHub: true
+#   riverExclusionPadding: 10
+#   allowedBiomes:
+#   - Plains
+#   - Hills
+#   - Forest
+#   allowWater: false
+#   allowRandomRotation: true
+#   minSpacing: 64
+#   footprintRadius: 16
+#
+# Then reference them inside world_gen_configs.yml:
+#   fixedPois:
+#   - preset: MedievalCityExample
+#     position: 0, 0
+#     rotationDegrees: 0
+#   randomPois:
+#   - preset: MedievalWatchtowerExample
+#     count: 8
+#     minDistanceFromOrigin: 160
+#     maxDistanceFromOrigin: 600
+#     maxAttemptsPerPoi: 80

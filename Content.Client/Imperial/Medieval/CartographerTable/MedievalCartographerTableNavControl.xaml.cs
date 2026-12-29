@@ -11,8 +11,6 @@ using Robust.Client.UserInterface.XAML;
 using Robust.Shared.Collections;
 using Robust.Shared.Map;
 using Robust.Shared.Map.Components;
-using Robust.Shared.Physics;
-using Robust.Shared.Physics.Components;
 using Robust.Shared.Utility;
 
 namespace Content.Client.Imperial.Medieval.CartographerTable;
@@ -34,7 +32,17 @@ public sealed partial class MedievalCartographerTableNavControl : BaseShuttleCon
     private Angle? _rotation;
     private bool _rotateWithEntity = true;
 
+    private readonly record struct CachedSilhouette(
+        NetEntity NetGridUid,
+        Vector2 WorldPosition,
+        Angle WorldRotation,
+        Color Color,
+        Box2 LocalAABB,
+        List<Vector2> Vertices);
+
     private List<CartographerRadarMarkerData> _radarMarkers = new();
+    private readonly List<CachedSilhouette> _cachedFullSilhouettes = new();
+    private readonly Dictionary<NetEntity, CartographerGridPoseData> _latestGridPoses = new();
     [Dependency] private readonly IResourceCache _resCache = default!;
 
     public MedievalCartographerTableNavControl() : base(32f, 256f, 256f)
@@ -62,6 +70,48 @@ public sealed partial class MedievalCartographerTableNavControl : BaseShuttleCon
 
         _radarMarkers.Clear();
         _radarMarkers.AddRange(state.RadarMarkers);
+
+        _latestGridPoses.Clear();
+        for (var i = 0; i < state.GridPoses.Count; i++)
+        {
+            var pose = state.GridPoses[i];
+            _latestGridPoses[pose.GridUid] = pose;
+        }
+    }
+
+    public void UpdateSilhouettes(List<CartographerGridSilhouetteData> silhouettes)
+    {
+        _cachedFullSilhouettes.Clear();
+        foreach (var sil in silhouettes)
+        {
+            var verts = new List<Vector2>(sil.LocalRects.Count * 6);
+            var localAABB = sil.LocalRects.Count > 0 ? sil.LocalRects[0] : Box2.Empty;
+            for (var i = 0; i < sil.LocalRects.Count; i++)
+            {
+                var r = sil.LocalRects[i];
+                localAABB = localAABB.Union(r);
+                var bl = new Vector2(r.Left, r.Bottom);
+                var br = new Vector2(r.Right, r.Bottom);
+                var tr = new Vector2(r.Right, r.Top);
+                var tl = new Vector2(r.Left, r.Top);
+
+                verts.Add(bl);
+                verts.Add(br);
+                verts.Add(tl);
+
+                verts.Add(br);
+                verts.Add(tl);
+                verts.Add(tr);
+            }
+
+            _cachedFullSilhouettes.Add(new CachedSilhouette(
+                sil.GridUid,
+                sil.WorldPosition,
+                sil.WorldRotation,
+                sil.Color ?? Color.LimeGreen,
+                localAABB,
+                verts));
+        }
     }
 
     protected override void Draw(DrawingHandleScreen handle)
@@ -74,8 +124,6 @@ public sealed partial class MedievalCartographerTableNavControl : BaseShuttleCon
             return;
 
         var xformQuery = EntManager.GetEntityQuery<TransformComponent>();
-        var fixturesQuery = EntManager.GetEntityQuery<FixturesComponent>();
-        var bodyQuery = EntManager.GetEntityQuery<PhysicsComponent>();
 
         if (!xformQuery.TryGetComponent(_coordinates.Value.EntityId, out var xform) ||
             xform.MapID == MapId.Nullspace)
@@ -93,9 +141,10 @@ public sealed partial class MedievalCartographerTableNavControl : BaseShuttleCon
         var shuttleToView = Matrix3x2.CreateScale(new Vector2(MinimapScale, -MinimapScale)) *
                             Matrix3x2.CreateTranslation(MidPointVector);
 
+        var drawnGrids = new HashSet<EntityUid>();
+
         var ourGridId = xform.GridUid;
-        if (EntManager.TryGetComponent<MapGridComponent>(ourGridId, out var ourGrid) &&
-            fixturesQuery.HasComponent(ourGridId.Value))
+        if (EntManager.TryGetComponent<MapGridComponent>(ourGridId, out var ourGrid))
         {
             var ourGridToWorld = _transform.GetWorldMatrix(ourGridId.Value);
             var ourGridToShuttle = Matrix3x2.Multiply(ourGridToWorld, worldToShuttle);
@@ -103,6 +152,7 @@ public sealed partial class MedievalCartographerTableNavControl : BaseShuttleCon
             var color = _shuttles.GetIFFColor(ourGridId.Value, self: true);
 
             DrawGridSilhouette(handle, ourGridToView, (ourGridId.Value, ourGrid), color);
+            drawnGrids.Add(ourGridId.Value);
         }
 
         var rot = ourEntRot + _rotation.Value;
@@ -123,16 +173,11 @@ public sealed partial class MedievalCartographerTableNavControl : BaseShuttleCon
         foreach (var grid in _grids)
         {
             var gridUid = grid.Owner;
-            if (gridUid == ourGridId ||
-                !fixturesQuery.HasComponent(gridUid) ||
-                !bodyQuery.TryGetComponent(gridUid, out var gridBody))
-            {
+            if (gridUid == ourGridId)
                 continue;
-            }
 
             EntManager.TryGetComponent<IFFComponent>(gridUid, out var iff);
-
-            if (!_shuttles.CanDraw(gridUid, gridBody, iff))
+            if (iff != null && (iff.Flags & IFFFlags.Hide) != 0)
                 continue;
 
             var gridToWorld = _transform.GetWorldMatrix(gridUid);
@@ -145,6 +190,40 @@ public sealed partial class MedievalCartographerTableNavControl : BaseShuttleCon
             var color = _shuttles.GetIFFColor(grid, self: false, iff);
 
             DrawGridSilhouette(handle, gridToView, grid, color);
+            drawnGrids.Add(gridUid);
+        }
+
+        // Draw cached server silhouettes (continents, islands, ships) even when out of loaded chunk range or outside PVS.
+        for (var i = 0; i < _cachedFullSilhouettes.Count; i++)
+        {
+            var sil = _cachedFullSilhouettes[i];
+            if (sil.Vertices.Count == 0)
+                continue;
+
+            var resolved = EntManager.TryGetEntity(sil.NetGridUid, out var gridUid);
+            if (resolved && drawnGrids.Contains(gridUid!.Value))
+                continue;
+
+            var worldPos = sil.WorldPosition;
+            var worldRot = sil.WorldRotation;
+            var color = sil.Color;
+            if (_latestGridPoses.TryGetValue(sil.NetGridUid, out var pose))
+            {
+                worldPos = pose.WorldPosition;
+                worldRot = pose.WorldRotation;
+                color = pose.Color;
+            }
+
+            var gridToWorld = Matrix3Helpers.CreateTransform(worldPos, worldRot);
+            var gridAABB = gridToWorld.TransformBox(sil.LocalAABB);
+            if (!gridAABB.Intersects(viewAABB))
+                continue;
+
+            var gridToView = gridToWorld * worldToShuttle * shuttleToView;
+            if (resolved && EntManager.TryGetComponent<IFFComponent>(gridUid!.Value, out var iff))
+                color = _shuttles.GetIFFColor(gridUid.Value, self: false, iff);
+
+            DrawCachedVertices(handle, gridToView, sil.Vertices, color);
         }
 
         DrawRadarMarkers(handle, worldToShuttle, shuttleToView, mapPos.Position);
@@ -174,6 +253,18 @@ public sealed partial class MedievalCartographerTableNavControl : BaseShuttleCon
         Entity<MapGridComponent> grid,
         Color color)
     {
+        for (var i = 0; i < _cachedFullSilhouettes.Count; i++)
+        {
+            var sil = _cachedFullSilhouettes[i];
+            if (EntManager.TryGetEntity(sil.NetGridUid, out var silGridUid) &&
+                silGridUid.Value == grid.Owner &&
+                sil.Vertices.Count > 0)
+            {
+                DrawCachedVertices(handle, gridToView, sil.Vertices, color);
+                return;
+            }
+        }
+
         var gridData = GridData.GetOrNew(grid.Owner);
 
         if (gridData.LastBuild < grid.Comp.LastTileModifiedTick)
@@ -205,15 +296,28 @@ public sealed partial class MedievalCartographerTableNavControl : BaseShuttleCon
             gridData.LastBuild = grid.Comp.LastTileModifiedTick;
         }
 
-        var totalData = gridData.Vertices.Count;
+        DrawCachedVertices(handle, gridToView, gridData.Vertices, color);
+    }
+
+    private void DrawCachedVertices(
+        DrawingHandleScreen handle,
+        Matrix3x2 gridToView,
+        List<Vector2> vertices,
+        Color color)
+    {
+        var totalData = vertices.Count;
+        if (totalData == 0)
+            return;
+
         Extensions.EnsureLength(ref _silhouetteVertices, totalData);
 
         for (var i = 0; i < totalData; i++)
         {
-            _silhouetteVertices[i] = Vector2.Transform(gridData.Vertices[i], gridToView);
+            _silhouetteVertices[i] = Vector2.Transform(vertices[i], gridToView);
         }
 
-        const int batchSize = 3 * 4096;
+        // Smaller batch size keeps DrawingHandleBase.DrawPrimitives stackalloc small and safe.
+        const int batchSize = 3 * 512;
 
         for (var start = 0; start < totalData; start += batchSize)
         {

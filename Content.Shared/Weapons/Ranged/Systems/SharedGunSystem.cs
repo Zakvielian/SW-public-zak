@@ -438,6 +438,20 @@ public abstract partial class SharedGunSystem : EntitySystem
             Projectiles.SetShooter(uid, projectile, shooter.Value);
             EntityManager.System<Content.Shared.Imperial.Medieval.Boss.SharedBossArenaRulesSystem>().TagSpell(uid, shooter, Content.Shared.Imperial.Medieval.Boss.BossArenaDamageKind.Projectiles);
         }
+
+        if (_netManager.IsServer && direction.LengthSquared() > 0.0001f)
+        {
+            var mapCoords = TransformSystem.GetMapCoordinates(uid);
+            var chunkEv = new Content.Shared.Imperial.Medieval.Chunking.MedievalChunkRequestLineEvent(
+                gunUid ?? user,
+                mapCoords.MapId,
+                mapCoords.Position,
+                direction,
+                ChunksAhead: 2,
+                HoldSeconds: 8f,
+                SourceCooldownSeconds: 1f);
+            RaiseLocalEvent(ref chunkEv);
+        }
         //Imperial medieval stop
 
         TransformSystem.SetWorldRotation(uid, direction.ToWorldAngle() + projectile.Angle);
