@@ -320,9 +320,27 @@ public sealed class MedievalChunkWorldRuntime
     public float DemandTimer;
     public float DebugSyncTimer;
 
+    // Background progressive pregeneration state (used only when EnableChunkUnload == false).
+    public bool PregenInitialized;
+    public bool PregenComplete;
+    public bool PregenSkippedOversized;
+    public float PregenEffectiveRadius;
+    public readonly List<Vector2i> PregenQueue = new();
+    public int PregenIndex;
+
     public MedievalChunkWorldRuntime(EntityUid gridUid)
     {
         GridUid = gridUid;
+    }
+
+    public void ResetPregen()
+    {
+        PregenInitialized = false;
+        PregenComplete = false;
+        PregenSkippedOversized = false;
+        PregenEffectiveRadius = 0f;
+        PregenQueue.Clear();
+        PregenIndex = 0;
     }
 
     public void ResetProfiling()

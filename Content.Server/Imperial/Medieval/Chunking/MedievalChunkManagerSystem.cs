@@ -37,10 +37,13 @@ namespace Content.Server.Imperial.Medieval.Chunking;
 public sealed class MedievalChunkManagerSystem : EntitySystem
 {
     private const int DebugUnloadedChunkRange = 12;
+    private const string AnchorTileId = "MedievalWorldAnchorTile";
+    private const float AutoPregenMaxRadiusTiles = 1280f;
 
     [Dependency] private readonly IDependencyCollection _deps = default!;
     [Dependency] private readonly IGameTiming _timing = default!;
     [Dependency] private readonly ILogManager _logManager = default!;
+    [Dependency] private readonly ITileDefinitionManager _tileDefs = default!;
     [Dependency] private readonly AtmosphereSystem _atmos = default!;
     [Dependency] private readonly DecalSystem _decals = default!;
     [Dependency] private readonly EntityLookupSystem _lookup = default!;
@@ -55,6 +58,7 @@ public sealed class MedievalChunkManagerSystem : EntitySystem
     private ISawmill _sawmill = default!;
 
     private readonly Dictionary<EntityUid, MedievalChunkWorldRuntime> _worlds = new();
+    private readonly HashSet<EntityUid> _knownWorldGrids = new();
     private readonly Dictionary<ICommonSession, EntityUid?> _debugSubscribers = new();
     private readonly List<Vector2i> _tempCoords = new();
     private readonly Dictionary<Vector2i, float> _demandBuffer = new();
@@ -88,6 +92,7 @@ public sealed class MedievalChunkManagerSystem : EntitySystem
         _physicsQuery = GetEntityQuery<PhysicsComponent>();
         _xformQuery = GetEntityQuery<TransformComponent>();
 
+        SubscribeLocalEvent<MedievalChunkWorldComponent, ComponentStartup>(OnWorldStartup);
         SubscribeLocalEvent<MedievalChunkWorldComponent, MapInitEvent>(OnWorldMapInit);
         SubscribeLocalEvent<MedievalChunkWorldComponent, ComponentShutdown>(OnWorldShutdown);
         SubscribeLocalEvent<MedievalChunkWorldComponent, MedievalChunkMarkAreaEvent>(OnMarkArea);
@@ -96,15 +101,103 @@ public sealed class MedievalChunkManagerSystem : EntitySystem
         SubscribeLocalEvent<PlayerDetachedEvent>(OnPlayerDetached);
     }
 
+    private void OnWorldStartup(EntityUid uid, MedievalChunkWorldComponent comp, ComponentStartup args)
+    {
+        _knownWorldGrids.Add(uid);
+    }
+
     private void OnWorldMapInit(EntityUid uid, MedievalChunkWorldComponent comp, MapInitEvent args)
     {
         if (comp.IsInitialized)
         {
-            EnsureRuntime(uid);
+            var rt = EnsureRuntime(uid);
+            if (rt != null)
+                RestoreStaticChunksFromState(uid, comp, rt);
             return;
         }
 
         InitializeWorld(uid, comp.ChunkSize, comp.MaxWorldRange, comp.SliceExistingOnInit);
+    }
+
+    private void EnsureStorageMap(EntityUid gridUid, MedievalChunkWorldComponent comp)
+    {
+        if (comp.StorageMapUid is { } existing && Exists(existing))
+            return;
+
+        var storageMap = _mapSystem.CreateMap(out _, runMapInit: false);
+        _metaData.SetEntityName(storageMap, $"MedievalChunkStorage ({ToPrettyString(gridUid)})");
+        _mapSystem.SetPaused(storageMap, true);
+        comp.StorageMapUid = storageMap;
+    }
+
+    private void RestoreStaticChunksFromState(EntityUid gridUid, MedievalChunkWorldComponent comp, MedievalChunkWorldRuntime rt)
+    {
+        if (comp.EnableChunkUnload)
+            EnsureStorageMap(gridUid, comp);
+
+        EnsureWorldBoundary(gridUid, comp);
+
+        rt.StaticChunkCoords.Clear();
+        rt.StaticHubPositions.Clear();
+
+        for (var i = 0; i < comp.StaticChunks.Count; i++)
+        {
+            var coord = comp.StaticChunks[i];
+            if (!rt.StaticChunkCoords.Contains(coord))
+                rt.StaticChunkCoords.Add(coord);
+            var chunk = GetOrCreateChunk(rt, gridUid, coord, MedievalChunkKind.Static);
+            chunk.Kind = MedievalChunkKind.Static;
+            chunk.Tag = "Static";
+            chunk.IsGenerated = true;
+            chunk.State = MedievalChunkState.Loaded;
+            rt.LoadedChunks.Add(coord);
+        }
+
+        var areaEnum = AllEntityQuery<MedievalChunkStaticAreaComponent, TransformComponent>();
+        while (areaEnum.MoveNext(out _, out var area, out var ax))
+        {
+            if (ax.GridUid != gridUid)
+                continue;
+
+            var centerTile = new Vector2i((int) MathF.Floor(ax.LocalPosition.X), (int) MathF.Floor(ax.LocalPosition.Y));
+            var minChunk = MedievalChunkConstants.TileToChunk(centerTile - area.HalfExtents, comp.ChunkSize);
+            var maxChunk = MedievalChunkConstants.TileToChunk(centerTile + area.HalfExtents, comp.ChunkSize);
+            for (var cy = minChunk.Y; cy <= maxChunk.Y; cy++)
+            {
+                for (var cx = minChunk.X; cx <= maxChunk.X; cx++)
+                {
+                    var coord = new Vector2i(cx, cy);
+                    if (!rt.StaticChunkCoords.Contains(coord))
+                        rt.StaticChunkCoords.Add(coord);
+                    var chunk = GetOrCreateChunk(rt, gridUid, coord, MedievalChunkKind.Static);
+                    chunk.Kind = MedievalChunkKind.Static;
+                    chunk.Tag = "Static";
+                    chunk.IsGenerated = true;
+                    chunk.State = MedievalChunkState.Loaded;
+                    rt.LoadedChunks.Add(coord);
+                }
+            }
+
+            if (area.ReportAsHub)
+                AddStaticHub(rt, ax.LocalPosition);
+        }
+
+        if (rt.StaticHubPositions.Count == 0 && rt.StaticChunkCoords.Count > 0)
+            AddClusterHubPositions(rt, comp.ChunkSize);
+
+        foreach (var coord in rt.LoadedChunks)
+            UpdateNeighborMask(rt, coord);
+
+        SyncStaticChunksToComponent(comp, rt);
+        UpdateCounters(comp, rt);
+        Dirty(gridUid, comp);
+        RaiseStaticAreasUpdated(gridUid, rt, comp.ChunkSize);
+    }
+
+    private static void SyncStaticChunksToComponent(MedievalChunkWorldComponent comp, MedievalChunkWorldRuntime rt)
+    {
+        comp.StaticChunks.Clear();
+        comp.StaticChunks.AddRange(rt.StaticChunkCoords);
     }
 
     private void OnWorldShutdown(EntityUid uid, MedievalChunkWorldComponent comp, ComponentShutdown args)
@@ -116,6 +209,7 @@ public sealed class MedievalChunkManagerSystem : EntitySystem
             QueueDel(boundary);
 
         _worlds.Remove(uid);
+        _knownWorldGrids.Remove(uid);
     }
 
     private void OnPlayerDetached(PlayerDetachedEvent args)
@@ -169,7 +263,27 @@ public sealed class MedievalChunkManagerSystem : EntitySystem
 
         UpdateCounters(comp, rt);
         if (changedStatic)
+        {
+            if (args.IsStatic)
+                RefreshStaticHubs(uid, rt, comp.ChunkSize);
+            SyncStaticChunksToComponent(comp, rt);
+            Dirty(uid, comp);
             RaiseStaticAreasUpdated(uid, rt, comp.ChunkSize);
+        }
+    }
+
+    private void RefreshStaticHubs(EntityUid gridUid, MedievalChunkWorldRuntime rt, int chunkSize)
+    {
+        rt.StaticHubPositions.Clear();
+        var areaEnum = AllEntityQuery<MedievalChunkStaticAreaComponent, TransformComponent>();
+        while (areaEnum.MoveNext(out _, out var area, out var ax))
+        {
+            if (ax.GridUid == gridUid && area.ReportAsHub)
+                AddStaticHub(rt, ax.LocalPosition);
+        }
+
+        if (rt.StaticHubPositions.Count == 0 && rt.StaticChunkCoords.Count > 0)
+            AddClusterHubPositions(rt, chunkSize);
     }
 
     private void OnQueryStaticAreas(EntityUid uid, MedievalChunkWorldComponent comp, ref MedievalChunkQueryStaticAreasEvent args)
@@ -234,13 +348,8 @@ public sealed class MedievalChunkManagerSystem : EntitySystem
         comp.MaxWorldRange = MathF.Max(comp.ChunkSize * 2f, maxWorldRangeOverride ?? comp.MaxWorldRange);
         comp.SliceExistingOnInit = sliceExistingMap;
 
-        if (comp.StorageMapUid is not { } storageMap || !Exists(storageMap))
-        {
-            storageMap = _mapSystem.CreateMap(out _, runMapInit: false);
-            _metaData.SetEntityName(storageMap, $"MedievalChunkStorage ({ToPrettyString(gridUid)})");
-            _mapSystem.SetPaused(storageMap, true);
-            comp.StorageMapUid = storageMap;
-        }
+        if (comp.EnableChunkUnload)
+            EnsureStorageMap(gridUid, comp);
 
         var runtime = new MedievalChunkWorldRuntime(gridUid);
         _worlds[gridUid] = runtime;
@@ -372,7 +481,7 @@ public sealed class MedievalChunkManagerSystem : EntitySystem
             }
         }
 
-        var areaEnum = EntityQueryEnumerator<MedievalChunkStaticAreaComponent, TransformComponent>();
+        var areaEnum = AllEntityQuery<MedievalChunkStaticAreaComponent, TransformComponent>();
         while (areaEnum.MoveNext(out _, out var area, out var ax))
         {
             if (ax.GridUid != gridUid)
@@ -418,6 +527,8 @@ public sealed class MedievalChunkManagerSystem : EntitySystem
         if (runtime.StaticHubPositions.Count == 0 && runtime.StaticChunkCoords.Count > 0)
             AddClusterHubPositions(runtime, comp.ChunkSize);
 
+        SyncStaticChunksToComponent(comp, runtime);
+        Dirty(gridUid, comp);
         RaiseStaticAreasUpdated(gridUid, runtime, comp.ChunkSize);
 
         foreach (var coord in runtime.LoadedChunks)
@@ -502,7 +613,7 @@ public sealed class MedievalChunkManagerSystem : EntitySystem
 
     public EntityUid? FindWorldGridOnMap(MapId mapId)
     {
-        var query = EntityQueryEnumerator<MedievalChunkWorldComponent, TransformComponent>();
+        var query = AllEntityQuery<MedievalChunkWorldComponent, TransformComponent>();
         while (query.MoveNext(out var uid, out _, out var xform))
         {
             if (xform.MapID == mapId)
@@ -579,6 +690,7 @@ public sealed class MedievalChunkManagerSystem : EntitySystem
             return;
 
         var chunk = GetOrCreateChunk(rt, gridUid, coord, isStatic ? MedievalChunkKind.Static : MedievalChunkKind.Dynamic);
+        var wasStatic = chunk.Kind == MedievalChunkKind.Static;
         chunk.Kind = isStatic ? MedievalChunkKind.Static : MedievalChunkKind.Dynamic;
 
         if (isStatic)
@@ -596,7 +708,179 @@ public sealed class MedievalChunkManagerSystem : EntitySystem
         }
 
         if (_worldQuery.TryGetComponent(gridUid, out var comp))
+        {
+            SyncStaticChunksToComponent(comp, rt);
             UpdateCounters(comp, rt);
+            Dirty(gridUid, comp);
+            if (wasStatic != isStatic)
+                RaiseStaticAreasUpdated(gridUid, rt, comp.ChunkSize);
+        }
+    }
+
+    /// <summary>
+    /// Clears all non-Static (Dynamic) chunks (tiles, parked/serialized data, and non-protected entities)
+    /// while leaving every Static chunk completely untouched so the generator can be restarted cleanly.
+    /// </summary>
+    public int ResetDynamicChunks(EntityUid gridUid, bool deleteImmediately = false)
+    {
+        if (!TryGetRuntime(gridUid, out var rt) || rt == null ||
+            !_worldQuery.TryGetComponent(gridUid, out var comp) ||
+            !_gridQuery.TryGetComponent(gridUid, out var grid))
+        {
+            return 0;
+        }
+
+        var chunkSize = comp.ChunkSize;
+        var dynamicCoords = new List<Vector2i>();
+        foreach (var (coord, chunk) in rt.Chunks)
+        {
+            if (chunk.Kind == MedievalChunkKind.Static)
+                continue;
+            dynamicCoords.Add(coord);
+        }
+
+        var tilesToClear = new List<(Vector2i, Tile)>();
+        var toDelete = new List<EntityUid>();
+
+        for (var i = 0; i < dynamicCoords.Count; i++)
+        {
+            var coord = dynamicCoords[i];
+            if (!rt.Chunks.TryGetValue(coord, out var chunk))
+                continue;
+
+            var localBounds = MedievalChunkConstants.ChunkToLocalBounds(coord, chunkSize);
+
+            if (rt.LoadedChunks.Contains(coord))
+            {
+                _unloadLookupBuffer.Clear();
+                _lookup.GetLocalEntitiesIntersecting(gridUid, localBounds, _unloadLookupBuffer, LookupFlags.Uncontained);
+                foreach (var child in _unloadLookupBuffer)
+                {
+                    if (child == comp.BoundaryEntity || !_xformQuery.TryGetComponent(child, out var cx) || cx.ParentUid != gridUid)
+                        continue;
+                    if (!localBounds.Contains(cx.LocalPosition))
+                        continue;
+                    if (BlocksChunkUnload(child) || ShouldParkInsteadOfSerialize(child) || HasComp<MedievalChunkStaticAreaComponent>(child))
+                        continue;
+                    // Also keep any mapper markers (river anchors, bridge markers, etc.) intact.
+                    if (TryComp<MetaDataComponent>(child, out var meta) &&
+                        (meta.EntityName.StartsWith("RiverAnchor:", StringComparison.Ordinal) ||
+                         meta.EntityName.StartsWith("BridgeMarker:", StringComparison.Ordinal)))
+                    {
+                        continue;
+                    }
+                    toDelete.Add(child);
+                }
+
+                var tileEnum = _mapSystem.GetTilesEnumerator(gridUid, grid, localBounds, ignoreEmpty: true);
+                while (tileEnum.MoveNext(out var tileRef))
+                    tilesToClear.Add((tileRef.GridIndices, Tile.Empty));
+
+                if (HasComp<DecalGridComponent>(gridUid))
+                {
+                    var decals = _decals.GetDecalsIntersecting(gridUid, localBounds);
+                    foreach (var (decalId, _) in decals)
+                        _decals.RemoveDecal(gridUid, decalId);
+                }
+            }
+
+            // Delete parked entities that belonged to this dynamic chunk.
+            for (var pi = 0; pi < chunk.ParkedEntities.Count; pi++)
+            {
+                var pEnt = chunk.ParkedEntities[pi].Uid;
+                if (Exists(pEnt) && !Terminating(pEnt) && !BlocksChunkUnload(pEnt) && !ShouldParkInsteadOfSerialize(pEnt))
+                    toDelete.Add(pEnt);
+            }
+
+            rt.LoadedChunks.Remove(coord);
+            rt.PendingUnloadChunks.Remove(coord);
+            rt.Chunks.Remove(coord);
+        }
+
+        EnsureGridNotEmptyAfterClear(gridUid, grid, tilesToClear);
+        if (tilesToClear.Count > 0)
+            _mapSystem.SetTiles(gridUid, grid, tilesToClear);
+        else if (!HasAnyNonEmptyTile(gridUid, grid) && _tileDefs.TryGetDefinition(AnchorTileId, out var anchorDef))
+            _mapSystem.SetTile(gridUid, grid, Vector2i.Zero, new Tile(anchorDef.TileId));
+
+        for (var i = 0; i < toDelete.Count; i++)
+        {
+            var ent = toDelete[i];
+            if (!Exists(ent) || Terminating(ent))
+                continue;
+
+            if (deleteImmediately)
+                Del(ent);
+            else
+                QueueDel(ent);
+        }
+
+        rt.LoadQueue.Clear();
+        rt.ResetPregen();
+        UpdateCounters(comp, rt);
+        Dirty(gridUid, comp);
+        rt.DemandTimer = comp.DemandUpdateInterval;
+        return dynamicCoords.Count;
+    }
+
+    public void SetChunkUnloadEnabled(EntityUid gridUid, bool enabled)
+    {
+        if (!TryGetRuntime(gridUid, out var rt) || rt == null || !_worldQuery.TryGetComponent(gridUid, out var comp))
+            return;
+
+        comp.EnableChunkUnload = enabled;
+        if (enabled)
+            EnsureStorageMap(gridUid, comp);
+        else
+            CancelAllPendingUnloads(rt);
+
+        rt.DemandTimer = comp.DemandUpdateInterval;
+        Dirty(gridUid, comp);
+    }
+
+    public void ConfigureBackgroundPregen(EntityUid gridUid, bool enabled, float? radiusTiles = null)
+    {
+        if (!TryGetRuntime(gridUid, out var rt) || rt == null || !_worldQuery.TryGetComponent(gridUid, out var comp))
+            return;
+
+        comp.EnableBackgroundPregen = enabled;
+        if (radiusTiles is { } r)
+        {
+            comp.PregenRadius = MathF.Max(0f, r);
+            rt.ResetPregen();
+        }
+
+        Dirty(gridUid, comp);
+    }
+
+    private static void CancelAllPendingUnloads(MedievalChunkWorldRuntime rt)
+    {
+        foreach (var coord in rt.PendingUnloadChunks)
+        {
+            if (rt.Chunks.TryGetValue(coord, out var ch) && ch.State == MedievalChunkState.PendingUnload)
+            {
+                ch.State = MedievalChunkState.Loaded;
+                ch.UnloadGeneration++;
+            }
+        }
+        rt.PendingUnloadChunks.Clear();
+        rt.PendingUnloadQueue.Clear();
+    }
+
+    public void SetMappingMode(EntityUid gridUid, bool enabled, int? ghostLoadRadius = null)
+    {
+        if (!TryGetRuntime(gridUid, out var rt) || rt == null || !_worldQuery.TryGetComponent(gridUid, out var comp))
+            return;
+
+        comp.MappingMode = enabled;
+        if (ghostLoadRadius is { } gr)
+            comp.MappingGhostLoadRadius = Math.Clamp(gr, 0, 12);
+
+        if (enabled)
+            CancelAllPendingUnloads(rt);
+
+        rt.DemandTimer = comp.DemandUpdateInterval;
+        Dirty(gridUid, comp);
     }
 
     public bool ForceLoadChunk(EntityUid gridUid, Vector2i coord, bool pin = false)
@@ -639,7 +923,12 @@ public sealed class MedievalChunkManagerSystem : EntitySystem
 
     public void ToggleDebugOverlay(ICommonSession session, EntityUid? targetGrid = null)
     {
-        if (_debugSubscribers.ContainsKey(session))
+        SetDebugOverlay(session, !_debugSubscribers.ContainsKey(session), targetGrid);
+    }
+
+    public void SetDebugOverlay(ICommonSession session, bool enabled, EntityUid? targetGrid = null)
+    {
+        if (!enabled)
         {
             _debugSubscribers.Remove(session);
             RaiseNetworkEvent(new MedievalChunkDebugToggleEvent(false), session);
@@ -658,20 +947,29 @@ public sealed class MedievalChunkManagerSystem : EntitySystem
     {
         base.Update(frameTime);
 
-        if (_worlds.Count == 0)
+        if (_worlds.Count == 0 && _knownWorldGrids.Count == 0)
             return;
 
-        UpdateBoundaryAgents();
+        if (_worlds.Count > 0)
+            UpdateBoundaryAgents();
 
-        var worldEnum = EntityQueryEnumerator<MedievalChunkWorldComponent>();
+        var worldEnum = AllEntityQuery<MedievalChunkWorldComponent>();
         while (worldEnum.MoveNext(out var gridUid, out var comp))
         {
             if (!comp.IsInitialized)
                 continue;
 
-            var runtime = EnsureRuntime(gridUid);
+            // Only MappingMode maps keep streaming/generating while paused; normal paused maps stay frozen.
+            if (!comp.MappingMode && Paused(gridUid))
+                continue;
+
+            var hadRuntime = _worlds.TryGetValue(gridUid, out var runtime);
+            runtime ??= EnsureRuntime(gridUid);
             if (runtime == null)
                 continue;
+
+            if (!hadRuntime)
+                RestoreStaticChunksFromState(gridUid, comp, runtime);
 
             runtime.ElapsedClock += frameTime;
             runtime.DemandTimer += frameTime;
@@ -686,6 +984,7 @@ public sealed class MedievalChunkManagerSystem : EntitySystem
             TickActiveParking(gridUid, comp, runtime);
             ProcessLoadQueue(gridUid, comp, runtime);
             TickActiveUnparking(gridUid, comp, runtime);
+            TickBackgroundPregen(gridUid, comp, runtime);
             UpdateCounters(comp, runtime);
 
             if (_debugSubscribers.Count > 0)
@@ -712,7 +1011,7 @@ public sealed class MedievalChunkManagerSystem : EntitySystem
         var safeDt = MathF.Max(0.01f, deltaTime);
 
         // 1. Players with Mind/Actor (and ghosts with their own radius) + narrow forward velocity lookahead.
-        var mindEnum = EntityQueryEnumerator<MindContainerComponent, TransformComponent>();
+        var mindEnum = AllEntityQuery<MindContainerComponent, TransformComponent>();
         while (mindEnum.MoveNext(out var uid, out var mind, out var xform))
         {
             if (!mind.HasMind && !_actorQuery.HasComponent(uid))
@@ -723,7 +1022,9 @@ public sealed class MedievalChunkManagerSystem : EntitySystem
 
             var localPos = ToGridLocalPos(gridUid, xform);
             var center = MedievalChunkConstants.WorldToChunk(localPos, comp.ChunkSize);
-            var radius = _ghostQuery.HasComponent(uid) ? comp.GhostLoadRadius : comp.LoadRadius;
+            var radius = _ghostQuery.HasComponent(uid)
+                ? (comp.MappingMode ? comp.MappingGhostLoadRadius : comp.GhostLoadRadius)
+                : comp.LoadRadius;
             if (radius < 0)
                 continue;
 
@@ -739,7 +1040,7 @@ public sealed class MedievalChunkManagerSystem : EntitySystem
         runtime.NextDemandPositions.Clear();
 
         // 2. ChunkLoader anchors (bases, beacons, carts, ships, quest objects).
-        var loaderEnum = EntityQueryEnumerator<MedievalChunkLoaderComponent, TransformComponent>();
+        var loaderEnum = AllEntityQuery<MedievalChunkLoaderComponent, TransformComponent>();
         while (loaderEnum.MoveNext(out _, out var loader, out var xform))
         {
             if (!loader.Enabled)
@@ -754,7 +1055,7 @@ public sealed class MedievalChunkManagerSystem : EntitySystem
         }
 
         // 3. Protected entities that require their chunk to stay loaded.
-        var protEnum = EntityQueryEnumerator<MedievalChunkProtectedComponent, TransformComponent>();
+        var protEnum = AllEntityQuery<MedievalChunkProtectedComponent, TransformComponent>();
         while (protEnum.MoveNext(out _, out var prot, out var xform))
         {
             if (!prot.KeepChunkLoaded || xform.GridUid != gridUid)
@@ -840,6 +1141,9 @@ public sealed class MedievalChunkManagerSystem : EntitySystem
         }
 
         runtime.QueueSortBuffer.Clear();
+
+        if (comp.MappingMode || !comp.EnableChunkUnload)
+            return;
 
         _tempCoords.Clear();
         foreach (var coord in runtime.LoadedChunks)
@@ -1109,7 +1413,7 @@ public sealed class MedievalChunkManagerSystem : EntitySystem
         MedievalChunkWorldComponent comp,
         MedievalChunkWorldRuntime runtime)
     {
-        if (runtime.PendingUnloadQueue.Count == 0)
+        if (comp.MappingMode || !comp.EnableChunkUnload || runtime.PendingUnloadQueue.Count == 0)
             return;
 
         // O(1) early exit when the earliest pending deadline has not expired yet.
@@ -1610,7 +1914,7 @@ public sealed class MedievalChunkManagerSystem : EntitySystem
 
     private void TickActiveParking(EntityUid gridUid, MedievalChunkWorldComponent comp, MedievalChunkWorldRuntime runtime)
     {
-        if (runtime.ActiveParkingChunks.Count == 0)
+        if (!comp.EnableChunkUnload || runtime.ActiveParkingChunks.Count == 0)
             return;
 
         if (!_gridQuery.TryGetComponent(gridUid, out var grid) || comp.StorageMapUid is not { } storageMap || !Exists(storageMap))
@@ -1815,11 +2119,17 @@ public sealed class MedievalChunkManagerSystem : EntitySystem
             return;
 
         chunk.ParkedEntities.Add(new MedievalParkedEntity(uid, px.LocalPosition, px.LocalRotation, px.Anchored));
+        // Keep BodyType.Static when parking anchored entities (default setPhysics: true turns every parked
+        // water/tree/rock into a BodyType.Dynamic body and leaks it into the global Physics AwakeBodies list!).
         if (px.Anchored)
-            _transform.Unanchor(uid, px);
+            _transform.Unanchor(uid, px, setPhysics: false);
 
         // Park at original LocalPosition on the paused holding map to prevent broadphase pile-up at (0,0).
         _transform.SetCoordinates(uid, px, new EntityCoordinates(storageMap, px.LocalPosition));
+
+        // Ensure parked dynamic entities also leave the global AwakeBodies list (HandleMapChange does not remove them).
+        if (_physicsQuery.TryGetComponent(uid, out var body) && body.Awake)
+            _physics.SetAwake((uid, body), false);
     }
 
     private int UnparkEntitySlice(
@@ -1879,6 +2189,48 @@ public sealed class MedievalChunkManagerSystem : EntitySystem
         return tiles;
     }
 
+    private bool HasAnyNonEmptyTile(EntityUid gridUid, MapGridComponent grid)
+    {
+        var tileEnum = _mapSystem.GetAllTilesEnumerator(gridUid, grid, ignoreEmpty: true);
+        return tileEnum.MoveNext(out _);
+    }
+
+    private void EnsureGridNotEmptyAfterClear(EntityUid gridUid, MapGridComponent grid, List<(Vector2i, Tile)> tilesToClear)
+    {
+        if (tilesToClear.Count == 0)
+            return;
+
+        var clearedSet = new HashSet<Vector2i>(tilesToClear.Count);
+        for (var i = 0; i < tilesToClear.Count; i++)
+            clearedSet.Add(tilesToClear[i].Item1);
+
+        var tileEnum = _mapSystem.GetAllTilesEnumerator(gridUid, grid, ignoreEmpty: true);
+        while (tileEnum.MoveNext(out var tileRef))
+        {
+            if (tileRef is { } tr && !clearedSet.Contains(tr.GridIndices))
+                return;
+        }
+
+        if (!_tileDefs.TryGetDefinition(AnchorTileId, out var def))
+        {
+            _sawmill.Warning($"Missing anchor tile '{AnchorTileId}'; clearing all tiles may delete grid {ToPrettyString(gridUid)}!");
+            return;
+        }
+
+        // Keep one invisible non-colliding tile so MapSystem.HandleGridEmpty never deletes the continent grid.
+        var anchorTile = new Tile(def.TileId);
+        for (var i = 0; i < tilesToClear.Count; i++)
+        {
+            if (tilesToClear[i].Item1 == Vector2i.Zero)
+            {
+                tilesToClear[i] = (Vector2i.Zero, anchorTile);
+                return;
+            }
+        }
+
+        tilesToClear.Add((Vector2i.Zero, anchorTile));
+    }
+
     private void FinalizeChunkUnload(
         EntityUid gridUid,
         MapGridComponent grid,
@@ -1888,7 +2240,11 @@ public sealed class MedievalChunkManagerSystem : EntitySystem
         List<(Vector2i, Tile)> tilesToClear)
     {
         if (tilesToClear.Count > 0)
+        {
+            if (runtime.StaticChunkCoords.Count == 0 || runtime.LoadedChunks.Count <= 4)
+                EnsureGridNotEmptyAfterClear(gridUid, grid, tilesToClear);
             _mapSystem.SetTiles(gridUid, grid, tilesToClear);
+        }
 
         chunk.IsParking = false;
         chunk.PendingParkEntities.Clear();
@@ -2057,6 +2413,121 @@ public sealed class MedievalChunkManagerSystem : EntitySystem
         return rt;
     }
 
+    private void TickBackgroundPregen(
+        EntityUid gridUid,
+        MedievalChunkWorldComponent comp,
+        MedievalChunkWorldRuntime runtime)
+    {
+        if (comp.MappingMode ||
+            comp.EnableChunkUnload ||
+            !comp.EnableBackgroundPregen ||
+            runtime.PregenComplete ||
+            runtime.LoadQueue.Count > 0 ||
+            Paused(gridUid))
+        {
+            return;
+        }
+
+        if (!runtime.PregenInitialized)
+        {
+            runtime.PregenInitialized = true;
+            var radius = comp.PregenRadius;
+            if (radius <= 0f)
+            {
+                var boundsEv = new MedievalChunkQueryPregenBoundsEvent(gridUid);
+                RaiseLocalEvent(gridUid, ref boundsEv, broadcast: true);
+                if (!boundsEv.Handled)
+                {
+                    runtime.PregenComplete = true;
+                    return;
+                }
+
+                radius = boundsEv.RadiusTiles;
+                if (radius > AutoPregenMaxRadiusTiles)
+                {
+                    runtime.PregenEffectiveRadius = radius;
+                    runtime.PregenSkippedOversized = true;
+                    runtime.PregenComplete = true;
+                    _sawmill.Warning(
+                        $"Skipping auto background pregen on {ToPrettyString(gridUid)} because radius {radius:F0}t > {AutoPregenMaxRadiusTiles:F0}t (diameter > {AutoPregenMaxRadiusTiles * 2f:F0}t). Chunks will still load progressively on demand without unloading. Use 'mchunk_pregen {radius:F0}' to force.");
+                    return;
+                }
+            }
+
+            if (radius <= 0f)
+            {
+                runtime.PregenComplete = true;
+                return;
+            }
+
+            runtime.PregenEffectiveRadius = radius;
+            var chunkSize = Math.Max(1, comp.ChunkSize);
+            var maxRange = MathF.Min(radius, comp.MaxWorldRange);
+            var radChunks = (int) MathF.Ceiling(maxRange / chunkSize);
+            var originChunk = MedievalChunkConstants.WorldToChunk(comp.WorldOrigin, chunkSize);
+            var maxDistSq = (maxRange + chunkSize * 0.75f) * (maxRange + chunkSize * 0.75f);
+            var candidates = new List<(Vector2i Coord, float DistSq)>();
+
+            for (var cy = originChunk.Y - radChunks; cy <= originChunk.Y + radChunks; cy++)
+            {
+                for (var cx = originChunk.X - radChunks; cx <= originChunk.X + radChunks; cx++)
+                {
+                    var coord = new Vector2i(cx, cy);
+                    if (runtime.LoadedChunks.Contains(coord))
+                        continue;
+
+                    var center = MedievalChunkConstants.ChunkToLocalCenter(coord, chunkSize);
+                    var distSq = Vector2.DistanceSquared(center, comp.WorldOrigin);
+                    if (distSq > maxDistSq)
+                        continue;
+
+                    candidates.Add((coord, distSq));
+                }
+            }
+
+            candidates.Sort(static (a, b) => a.DistSq.CompareTo(b.DistSq));
+            runtime.PregenQueue.Clear();
+            runtime.PregenQueue.Capacity = Math.Max(runtime.PregenQueue.Capacity, candidates.Count);
+            for (var i = 0; i < candidates.Count; i++)
+                runtime.PregenQueue.Add(candidates[i].Coord);
+            runtime.PregenIndex = 0;
+
+            if (runtime.PregenQueue.Count == 0)
+            {
+                runtime.PregenComplete = true;
+                return;
+            }
+
+            _sawmill.Info(
+                $"Started progressive background pregen on {ToPrettyString(gridUid)}: {runtime.PregenQueue.Count} chunks (radius={maxRange:F0}t, max {Math.Max(1, comp.PregenMaxChunksPerTick)}/tick, {comp.PregenMsBudget:F1}ms).");
+        }
+
+        var maxChunks = Math.Max(1, comp.PregenMaxChunksPerTick);
+        var msBudget = MathF.Max(0.25f, comp.PregenMsBudget);
+        var generated = 0;
+        var startTime = _timing.RealTime;
+
+        while (generated < maxChunks && runtime.PregenIndex < runtime.PregenQueue.Count)
+        {
+            if (generated > 0 && (_timing.RealTime - startTime).TotalMilliseconds >= msBudget)
+                break;
+
+            var coord = runtime.PregenQueue[runtime.PregenIndex++];
+            var chunk = GetOrCreateChunk(runtime, gridUid, coord);
+            if (chunk.State != MedievalChunkState.Unloaded || chunk.IsGenerated || chunk.Kind == MedievalChunkKind.Static)
+                continue;
+
+            if (LoadChunkNow(gridUid, comp, runtime, chunk))
+                generated++;
+        }
+
+        if (runtime.PregenIndex >= runtime.PregenQueue.Count && !runtime.PregenComplete)
+        {
+            runtime.PregenComplete = true;
+            _sawmill.Info($"Finished progressive background pregen on {ToPrettyString(gridUid)} ({runtime.PregenQueue.Count} chunks).");
+        }
+    }
+
     private static void UpdateCounters(MedievalChunkWorldComponent comp, MedievalChunkWorldRuntime runtime)
     {
         var staticCount = 0;
@@ -2084,9 +2555,19 @@ public sealed class MedievalChunkManagerSystem : EntitySystem
         if (!_worlds.TryGetValue(gridUid, out var rt))
             return "Perf: no runtime";
 
+        var unloadStatus = _worldQuery.TryGetComponent(gridUid, out var comp) && comp.EnableChunkUnload ? "ON" : "OFF";
+        var pregenStatus = comp == null || !comp.EnableBackgroundPregen || comp.EnableChunkUnload
+            ? "off"
+            : rt.PregenSkippedOversized
+                ? $"skip({rt.PregenEffectiveRadius:F0}t)"
+                : rt.PregenComplete
+                    ? (rt.PregenQueue.Count > 0 ? $"done({rt.PregenQueue.Count})" : "idle")
+                    : $"{rt.PregenIndex}/{rt.PregenQueue.Count}";
+
         return $"Perf avg/max | {rt.PopulateStats.Format("Pop")} | {rt.RestoreTilesStats.Format("RTile")} | " +
                $"{rt.UnparkStats.Format("Unpark")} | {rt.UnloadScanStats.Format("Scan")} | {rt.ParkStats.Format("Park")} | " +
-               $"Q(L/U): {rt.LoadQueue.Count}(max {rt.MaxLoadQueueDepth})/{rt.PendingUnloadChunks.Count}(max {rt.MaxUnloadQueueDepth})";
+               $"Q(L/U): {rt.LoadQueue.Count}(max {rt.MaxLoadQueueDepth})/{rt.PendingUnloadChunks.Count}(max {rt.MaxUnloadQueueDepth}) | " +
+               $"Unload:{unloadStatus} | Pregen:{pregenStatus}";
     }
 
     public void ResetProfiling(EntityUid gridUid)

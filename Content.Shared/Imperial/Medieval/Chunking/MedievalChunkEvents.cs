@@ -80,6 +80,17 @@ public record struct MedievalChunkQueryStaticAreasEvent(
     List<Box2> StaticChunkBounds);
 
 /// <summary>
+/// Raised on the world grid to query the recommended progressive pregeneration radius
+/// from an attached world generator without coupling Chunking to WorldGen.
+/// </summary>
+[ByRefEvent]
+public record struct MedievalChunkQueryPregenBoundsEvent(EntityUid GridUid)
+{
+    public bool Handled;
+    public float RadiusTiles;
+}
+
+/// <summary>
 /// Raised by external systems (e.g., POI placement) to tag a chunk rectangle as Static or Dynamic
 /// without introducing a hard dependency from Chunking to any generator.
 /// </summary>

@@ -10,6 +10,13 @@ public readonly record struct MedievalPlannedFeature(
     bool BlocksSpawn,
     bool Anchor = false);
 
+public readonly record struct MedievalRoadEdgeInfo(
+    string FromKey,
+    string ToKey,
+    Vector2 A,
+    Vector2 B,
+    bool IsManual);
+
 public readonly record struct MedievalRoadSegment(
     Vector2 Start,
     Vector2 End,
@@ -77,6 +84,63 @@ public readonly record struct MedievalRiverSegment(
     float EndHalfWidth,
     Box2 Bounds);
 
+public readonly record struct MedievalWorldGenZone(
+    Box2 Bounds,
+    bool IsEllipse = false,
+    string Name = "")
+{
+    public bool Contains(Vector2 point)
+    {
+        if (!Bounds.Contains(point))
+            return false;
+        if (!IsEllipse)
+            return true;
+
+        var rx = Bounds.Width * 0.5f;
+        var ry = Bounds.Height * 0.5f;
+        if (rx <= 0.001f || ry <= 0.001f)
+            return false;
+
+        var cx = (Bounds.Left + Bounds.Right) * 0.5f;
+        var cy = (Bounds.Bottom + Bounds.Top) * 0.5f;
+        var dx = (point.X - cx) / rx;
+        var dy = (point.Y - cy) / ry;
+        return dx * dx + dy * dy <= 1f;
+    }
+
+    public bool Intersects(Box2 box)
+    {
+        if (!Bounds.Intersects(box))
+            return false;
+        if (!IsEllipse)
+            return true;
+
+        var rx = Bounds.Width * 0.5f;
+        var ry = Bounds.Height * 0.5f;
+        if (rx <= 0.001f || ry <= 0.001f)
+            return false;
+
+        var cx = (Bounds.Left + Bounds.Right) * 0.5f;
+        var cy = (Bounds.Bottom + Bounds.Top) * 0.5f;
+        var nearX = Math.Clamp(cx, box.Left, box.Right);
+        var nearY = Math.Clamp(cy, box.Bottom, box.Top);
+        var dx = (nearX - cx) / rx;
+        var dy = (nearY - cy) / ry;
+        return dx * dx + dy * dy <= 1f;
+    }
+
+    public MedievalWorldGenZone Expanded(float pad)
+    {
+        var p = new Vector2(pad, pad);
+        return new MedievalWorldGenZone(new Box2(Bounds.BottomLeft - p, Bounds.TopRight + p), IsEllipse, Name);
+    }
+}
+
+public readonly record struct MedievalBridgePointData(
+    string Name,
+    Vector2 Position,
+    MedievalBridgeMarkerKind Kind = MedievalBridgeMarkerKind.Auto);
+
 public readonly record struct MedievalRiverNodeData(
     string GroupId,
     MedievalRiverAnchorRole Role,
@@ -120,6 +184,7 @@ public sealed class MedievalWorldGenRuntime
 
     public readonly List<Vector2> RoadNodes = new();
     public readonly List<MedievalRiverNodeData> RiverAnchors = new();
+    public readonly List<MedievalBridgePointData> BridgeMarkers = new();
     public readonly List<Box2> StaticChunkBounds = new();
     public readonly List<Box2> RiverExclusionZones = new();
     public readonly List<(Vector2 Center, float Radius)> PlacedPois = new();

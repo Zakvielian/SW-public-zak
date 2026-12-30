@@ -235,6 +235,42 @@ public sealed class MedievalChunkStaticCommand : LocalizedCommands
 }
 
 [AdminCommand(AdminFlags.Mapping)]
+public sealed class MedievalChunkMarkStaticCommand : LocalizedCommands
+{
+    [Dependency] private readonly IEntityManager _entManager = default!;
+
+    public override string Command => "mchunk_markstatic";
+    public override string Description => "Places a persistent MedievalChunkStaticArea marker at your position, marks ONLY intersecting chunks as Static (without freezing generated Dynamic chunks), saves them to StaticChunks, and notifies WorldGen.";
+    public override string Help => "mchunk_markstatic [areaName=StaticArea] [halfTiles=8] [reportAsHub=true]";
+
+    public override void Execute(IConsoleShell shell, string argStr, string[] args)
+    {
+        var gridUid = MedievalChunkCommandHelper.GetPlayerWorldGrid(_entManager, shell);
+        if (gridUid == null)
+            return;
+
+        var playerEnt = shell.Player!.AttachedEntity!.Value;
+        var pos = _entManager.GetComponent<TransformComponent>(playerEnt).LocalPosition;
+        var name = args.Length >= 1 && !string.IsNullOrWhiteSpace(args[0]) ? args[0] : "StaticArea";
+        var half = args.Length >= 2 && int.TryParse(args[1], out var h) ? Math.Clamp(h, 0, 512) : 8;
+        var reportHub = args.Length < 3 || !bool.TryParse(args[2], out var rh) || rh;
+
+        var marker = _entManager.SpawnEntity(null, new EntityCoordinates(gridUid.Value, pos));
+        _entManager.System<MetaDataSystem>().SetEntityName(marker, $"StaticArea:{name}");
+        var area = _entManager.EnsureComponent<MedievalChunkStaticAreaComponent>(marker);
+        area.AreaName = name;
+        area.HalfExtents = new Vector2i(half, half);
+        area.ReportAsHub = reportHub;
+
+        var bounds = new Box2(pos.X - half, pos.Y - half, pos.X + half, pos.Y + half);
+        var ev = new MedievalChunkMarkAreaEvent(gridUid.Value, bounds, IsStatic: true, MarkLoaded: true);
+        _entManager.EventBus.RaiseLocalEvent(gridUid.Value, ref ev);
+
+        shell.WriteLine($"Marked persistent static area '{name}' at ({pos.X:F1}, {pos.Y:F1}) ±{half}t (reportHub={reportHub}). Run 'mwgen_regen' to rebuild surrounding Dynamic chunks.");
+    }
+}
+
+[AdminCommand(AdminFlags.Mapping)]
 public sealed class MedievalChunkSpawnCommand : LocalizedCommands
 {
     [Dependency] private readonly IEntityManager _entManager = default!;
@@ -436,6 +472,86 @@ public sealed class MedievalChunkMetricsCommand : LocalizedCommands
             default:
                 shell.WriteError($"Unknown action '{action}'.\n{Help}");
                 break;
+        }
+    }
+}
+
+[AdminCommand(AdminFlags.Mapping)]
+public sealed class MedievalChunkUnloadToggleCommand : LocalizedCommands
+{
+    [Dependency] private readonly IEntityManager _entManager = default!;
+
+    public override string Command => "mchunk_autounload";
+    public override string Description => "Shows or toggles dynamic chunk unloading/parking (default: false — generate progressively once and keep loaded).";
+    public override string Help => "mchunk_autounload [true|false]";
+
+    public override void Execute(IConsoleShell shell, string argStr, string[] args)
+    {
+        var gridUid = MedievalChunkCommandHelper.GetPlayerWorldGrid(_entManager, shell);
+        if (gridUid == null)
+            return;
+
+        var comp = _entManager.GetComponent<MedievalChunkWorldComponent>(gridUid.Value);
+        if (args.Length == 0)
+        {
+            shell.WriteLine($"EnableChunkUnload={comp.EnableChunkUnload}");
+            return;
+        }
+
+        if (!bool.TryParse(args[0], out var enabled))
+        {
+            shell.WriteError(Help);
+            return;
+        }
+
+        _entManager.System<MedievalChunkManagerSystem>().SetChunkUnloadEnabled(gridUid.Value, enabled);
+        shell.WriteLine($"Set EnableChunkUnload={enabled} on grid {gridUid.Value}.");
+    }
+}
+
+[AdminCommand(AdminFlags.Mapping)]
+public sealed class MedievalChunkPregenCommand : LocalizedCommands
+{
+    [Dependency] private readonly IEntityManager _entManager = default!;
+
+    public override string Command => "mchunk_pregen";
+    public override string Description => "Shows or configures progressive background pregeneration (active when EnableChunkUnload is false).";
+    public override string Help => "mchunk_pregen [on|off|radiusTiles]";
+
+    public override void Execute(IConsoleShell shell, string argStr, string[] args)
+    {
+        var gridUid = MedievalChunkCommandHelper.GetPlayerWorldGrid(_entManager, shell);
+        if (gridUid == null)
+            return;
+
+        var comp = _entManager.GetComponent<MedievalChunkWorldComponent>(gridUid.Value);
+        var chunks = _entManager.System<MedievalChunkManagerSystem>();
+
+        if (args.Length == 0)
+        {
+            shell.WriteLine($"EnableBackgroundPregen={comp.EnableBackgroundPregen} | PregenRadius={comp.PregenRadius:F0} | MaxChunksPerTick={comp.PregenMaxChunksPerTick} | BudgetMs={comp.PregenMsBudget:F1}");
+            return;
+        }
+
+        var arg = args[0].Trim();
+        if (string.Equals(arg, "on", StringComparison.OrdinalIgnoreCase) || string.Equals(arg, "true", StringComparison.OrdinalIgnoreCase))
+        {
+            chunks.ConfigureBackgroundPregen(gridUid.Value, true);
+            shell.WriteLine("Background progressive pregen enabled.");
+        }
+        else if (string.Equals(arg, "off", StringComparison.OrdinalIgnoreCase) || string.Equals(arg, "false", StringComparison.OrdinalIgnoreCase))
+        {
+            chunks.ConfigureBackgroundPregen(gridUid.Value, false);
+            shell.WriteLine("Background progressive pregen disabled.");
+        }
+        else if (float.TryParse(arg, out var radius) && radius >= 0f)
+        {
+            chunks.ConfigureBackgroundPregen(gridUid.Value, true, radius);
+            shell.WriteLine($"Background progressive pregen enabled with radius={radius:F0}t (0=auto).");
+        }
+        else
+        {
+            shell.WriteError(Help);
         }
     }
 }

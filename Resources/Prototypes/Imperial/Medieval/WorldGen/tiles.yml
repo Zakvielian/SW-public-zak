@@ -1,0 +1,13 @@
+# Invisible, non-colliding anchor tile kept only when all Dynamic chunks are cleared
+# (e.g., mwgen_savemap / mwgen_regen with 0 Static chunks) so SS14 MapSystem.HandleGridEmpty
+# never deletes the continent MapGrid entity.
+- type: tile
+  id: MedievalWorldAnchorTile
+  name: tiles-space
+  friction: 0
+  isSubfloor: true
+  isSpace: true
+  sturdy: false
+  thermalConductivity: 0.4
+  heatCapacity: 700000
+  badSmellMod: 0 # imperial medieval badsmell

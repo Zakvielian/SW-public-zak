@@ -1,8 +1,12 @@
 using System.Numerics;
+using Content.Server.Imperial.Medieval.Chunking;
 using Content.Shared.Gravity;
 using Content.Shared.Imperial.Medieval.CartographerTable;
 using Content.Shared.Imperial.Medieval.Chunking;
 using Content.Shared.Imperial.Medieval.WorldGen;
+using Content.Shared.Salvage;
+using Robust.Shared.ContentPack;
+using Robust.Shared.EntitySerialization.Systems;
 using Robust.Shared.Map;
 using Robust.Shared.Map.Components;
 using Robust.Shared.Physics;
@@ -10,6 +14,7 @@ using Robust.Shared.Physics.Components;
 using Robust.Shared.Physics.Systems;
 using Robust.Shared.Prototypes;
 using Robust.Shared.Timing;
+using Robust.Shared.Utility;
 
 namespace Content.Server.Imperial.Medieval.WorldGen;
 
@@ -25,14 +30,19 @@ public sealed class MedievalWorldGenSystem : EntitySystem
     [Dependency] private readonly IGameTiming _timing = default!;
     [Dependency] private readonly ILogManager _logManager = default!;
     [Dependency] private readonly IPrototypeManager _proto = default!;
+    [Dependency] private readonly IResourceManager _res = default!;
     [Dependency] private readonly ITileDefinitionManager _tileDefs = default!;
+    [Dependency] private readonly MedievalChunkManagerSystem _chunks = default!;
     [Dependency] private readonly MedievalSpaceWorldSystem _spaceWorld = default!;
+    [Dependency] private readonly MapLoaderSystem _mapLoader = default!;
     [Dependency] private readonly SharedMapSystem _mapSystem = default!;
     [Dependency] private readonly SharedPhysicsSystem _physics = default!;
     [Dependency] private readonly SharedTransformSystem _transform = default!;
 
     private ISawmill _sawmill = default!;
     private readonly Dictionary<EntityUid, MedievalWorldGenRuntime> _runtimes = new();
+    private readonly Dictionary<EntityUid, MedievalWorldBakeJob> _bakeJobs = new();
+    private readonly List<EntityUid> _bakeKeyBuffer = new();
 
     private EntityQuery<MapGridComponent> _gridQuery;
     private EntityQuery<MedievalWorldGenComponent> _genQuery;
@@ -55,6 +65,7 @@ public sealed class MedievalWorldGenSystem : EntitySystem
         SubscribeLocalEvent<MedievalWorldGenComponent, MedievalChunkUnloadingEvent>(OnChunkUnloading);
         SubscribeLocalEvent<MedievalWorldGenComponent, MedievalChunkUnloadedEvent>(OnChunkUnloaded);
         SubscribeLocalEvent<MedievalWorldGenComponent, MedievalChunkQuerySpotEvent>(OnChunkQuerySpot);
+        SubscribeLocalEvent<MedievalWorldGenComponent, MedievalChunkQueryPregenBoundsEvent>(OnChunkQueryPregenBounds);
         SubscribeLocalEvent<MedievalWorldGenComponent, MedievalChunkStaticAreasUpdatedEvent>(OnStaticAreasUpdated);
         SubscribeLocalEvent<MedievalWorldGenComponent, MedievalChunkDebugInfoEvent>(OnDebugInfo);
         SubscribeLocalEvent<MedievalChunkMetricsColumnsEvent>(OnMetricsColumns);
@@ -65,6 +76,9 @@ public sealed class MedievalWorldGenSystem : EntitySystem
     public override void Update(float frameTime)
     {
         base.Update(frameTime);
+        if (_bakeJobs.Count > 0)
+            UpdateBakeJobs();
+
         if (_runtimes.Count == 0)
             return;
 
@@ -126,14 +140,434 @@ public sealed class MedievalWorldGenSystem : EntitySystem
 
     private void OnMapInit(EntityUid uid, MedievalWorldGenComponent comp, MapInitEvent args)
     {
-        if (comp.Enabled)
-            EnsureRuntime(uid, comp);
+        if (!comp.Enabled)
+            return;
+
+        var alreadyLoaded = _runtimes.ContainsKey(uid);
+        var rt = EnsureRuntime(uid, comp);
+        if (rt != null && alreadyLoaded)
+            SyncRuntimeFromMap(uid, rt);
+    }
+
+    private void SyncRuntimeFromMap(EntityUid gridUid, MedievalWorldGenRuntime runtime)
+    {
+        var staticEv = new MedievalChunkQueryStaticAreasEvent(gridUid, new List<Vector2>(), new List<Box2>());
+        RaiseLocalEvent(gridUid, ref staticEv, broadcast: true);
+        runtime.RoadNodes.Clear();
+        for (var i = 0; i < staticEv.StaticHubPositions.Count; i++)
+            AddRoadNodeInternal(runtime, staticEv.StaticHubPositions[i]);
+        runtime.StaticChunkBounds.Clear();
+        runtime.StaticChunkBounds.AddRange(staticEv.StaticChunkBounds);
+        runtime.Generator.SetStaticChunkBounds(runtime.StaticChunkBounds);
+
+        RebuildRiversFromAnchors(gridUid);
+        RebuildBridgeMarkers(gridUid);
+    }
+
+    /// <summary>
+    /// Rebuilds the generator (reloading fresh PNG layers from disk and applying an optional new seed)
+    /// and re-syncs all static chunks, river anchors, and bridge markers.
+    /// </summary>
+    public bool RegenerateWorld(EntityUid gridUid, int? seedOverride = null)
+    {
+        if (!_genQuery.TryGetComponent(gridUid, out var comp))
+            return false;
+
+        if (!_proto.TryIndex<MedievalWorldGenConfigPrototype>(comp.ConfigProto, out var config))
+            return false;
+
+        if (seedOverride is { } newSeed)
+            comp.Seed = newSeed;
+
+        var gen = CreateGenerator(config, comp);
+        var rt = new MedievalWorldGenRuntime(gridUid, config, gen);
+        _runtimes[gridUid] = rt;
+
+        SyncRuntimeFromMap(gridUid, rt);
+        Dirty(gridUid, comp);
+        return true;
     }
 
     private void OnShutdown(EntityUid uid, MedievalWorldGenComponent comp, ComponentShutdown args)
     {
         _runtimes.Remove(uid);
+        _bakeJobs.Remove(uid);
     }
+
+    #region Standalone Full-World Baking (No WorldGen / No Chunking)
+
+    private sealed class MedievalWorldBakeJob
+    {
+        public EntityUid GridUid;
+        public EntityUid MapUid;
+        public ResPath ResPath;
+        public int ChunkSize;
+        public float RadiusTiles;
+        public bool StripWorldGen;
+        public List<Vector2i> Chunks = new();
+        public int NextIndex;
+        public int GeneratedChunks;
+        public int SkippedChunks;
+        public int SpawnedEntities;
+        public int LastLoggedPercent = -10;
+        public TimeSpan StartedAt;
+        public bool WasChunkWorldInitialized;
+        public bool WasChunkPreGenEnabled;
+        public bool WasChunkMappingMode;
+    }
+
+    public bool TryStartBake(
+        EntityUid gridUid,
+        ResPath resPath,
+        float radiusOverride,
+        bool stripWorldGen,
+        out string message)
+    {
+        if (_bakeJobs.ContainsKey(gridUid))
+        {
+            message = "A bake job is already running on this grid. Wait for completion or run 'mwgen_bake cancel'.";
+            return false;
+        }
+
+        if (!_genQuery.TryGetComponent(gridUid, out var genComp) || !_gridQuery.TryGetComponent(gridUid, out _))
+        {
+            message = "Missing MedievalWorldGenComponent or MapGridComponent on grid.";
+            return false;
+        }
+
+        if (!_xformQuery.TryGetComponent(gridUid, out var gridXform) || gridXform.MapUid is not { } mapUid)
+        {
+            message = "Grid is not parented to a valid map.";
+            return false;
+        }
+
+        if (!TryGetRuntime(gridUid, out var rt) || rt == null)
+        {
+            message = "Failed to initialize MedievalWorldGen runtime.";
+            return false;
+        }
+
+        var radius = radiusOverride > 0f ? radiusOverride : MathF.Max(64f, genComp.IslandRadius + 48f);
+        var chunkComp = CompOrNull<MedievalChunkWorldComponent>(gridUid);
+        var chunkSize = Math.Max(4, chunkComp?.ChunkSize ?? MedievalChunkConstants.DefaultChunkSize);
+        var radChunks = (int) MathF.Ceiling(radius / chunkSize);
+        var originChunk = MedievalChunkConstants.WorldToChunk(genComp.WorldOrigin, chunkSize);
+        var maxDistSq = (radius + chunkSize * 0.75f) * (radius + chunkSize * 0.75f);
+
+        var candidates = new List<(Vector2i Coord, float DistSq)>();
+        var skipped = 0;
+
+        for (var cy = originChunk.Y - radChunks; cy <= originChunk.Y + radChunks; cy++)
+        {
+            for (var cx = originChunk.X - radChunks; cx <= originChunk.X + radChunks; cx++)
+            {
+                var coord = new Vector2i(cx, cy);
+                var center = MedievalChunkConstants.ChunkToLocalCenter(coord, chunkSize);
+                var distSq = Vector2.DistanceSquared(center, genComp.WorldOrigin);
+                if (distSq > maxDistSq)
+                    continue;
+
+                if (chunkComp != null && _chunks.IsChunkLoaded(gridUid, coord))
+                {
+                    skipped++;
+                    continue;
+                }
+
+                candidates.Add((coord, distSq));
+            }
+        }
+
+        candidates.Sort(static (a, b) => a.DistSq.CompareTo(b.DistSq));
+        var chunkList = new List<Vector2i>(candidates.Count);
+        for (var i = 0; i < candidates.Count; i++)
+            chunkList.Add(candidates[i].Coord);
+
+        var job = new MedievalWorldBakeJob
+        {
+            GridUid = gridUid,
+            MapUid = mapUid,
+            ResPath = resPath.ToRootedPath(),
+            ChunkSize = chunkSize,
+            RadiusTiles = radius,
+            StripWorldGen = stripWorldGen,
+            Chunks = chunkList,
+            SkippedChunks = skipped,
+            StartedAt = _timing.RealTime
+        };
+
+        if (chunkComp != null)
+        {
+            // Temporarily pause chunk streaming so nothing duplicates or unloads while baking.
+            job.WasChunkWorldInitialized = chunkComp.IsInitialized;
+            job.WasChunkPreGenEnabled = chunkComp.EnableBackgroundPregen;
+            job.WasChunkMappingMode = chunkComp.MappingMode;
+            chunkComp.EnableBackgroundPregen = false;
+            chunkComp.MappingMode = false;
+            chunkComp.IsInitialized = false;
+            Dirty(gridUid, chunkComp);
+        }
+
+        _bakeJobs[gridUid] = job;
+        message = $"Started standalone bake to '{job.ResPath}': {chunkList.Count} chunks to generate ({skipped} already loaded/static kept), radius={radius:F0}t (diameter≈{radius * 2f:F0}t), stripWorldGen={stripWorldGen}. Progress logs every 10% to server console.";
+        _sawmill.Info(message);
+        if (radius > 1024f)
+            _sawmill.Warning($"Large bake radius ({radius:F0}t -> diameter {radius * 2f:F0}t): expect a very large YAML file and high RAM usage.");
+        return true;
+    }
+
+    public bool CancelBake(EntityUid gridUid, out string message)
+    {
+        if (!_bakeJobs.Remove(gridUid, out var job))
+        {
+            message = "No bake job is currently running on this grid.";
+            return false;
+        }
+
+        if (TryComp<MedievalChunkWorldComponent>(gridUid, out var chunkComp))
+        {
+            chunkComp.IsInitialized = job.WasChunkWorldInitialized;
+            chunkComp.EnableBackgroundPregen = job.WasChunkPreGenEnabled;
+            chunkComp.MappingMode = job.WasChunkMappingMode;
+            Dirty(gridUid, chunkComp);
+        }
+
+        message = $"Cancelled bake job at {job.NextIndex}/{job.Chunks.Count} chunks (generated chunks remain on the live grid).";
+        _sawmill.Info(message);
+        return true;
+    }
+
+    private void UpdateBakeJobs()
+    {
+        _bakeKeyBuffer.Clear();
+        foreach (var k in _bakeJobs.Keys)
+            _bakeKeyBuffer.Add(k);
+
+        for (var kIdx = 0; kIdx < _bakeKeyBuffer.Count; kIdx++)
+        {
+            var gridUid = _bakeKeyBuffer[kIdx];
+            if (!_bakeJobs.TryGetValue(gridUid, out var job))
+                continue;
+
+            if (!Exists(gridUid) || !Exists(job.MapUid) || !_gridQuery.TryGetComponent(gridUid, out var grid) || !_runtimes.TryGetValue(gridUid, out var rt))
+            {
+                _bakeJobs.Remove(gridUid);
+                _sawmill.Error($"Bake aborted: grid {gridUid} or runtime disappeared.");
+                continue;
+            }
+
+            // 1. Drain any leftover deferred spawns from earlier MappingMode preview.
+            if (rt.PendingSpawns.Count > 0)
+            {
+                var drainStart = _timing.RealTime;
+                var drained = 0;
+                while (rt.PendingSpawns.Count > 0 && drained < 256 && (_timing.RealTime - drainStart).TotalMilliseconds < 16.0)
+                {
+                    var pending = rt.PendingSpawns.Peek();
+                    if (pending.Cancelled || pending.NextIndex >= pending.Features.Count)
+                    {
+                        rt.PendingSpawns.Dequeue();
+                        if (!pending.Cancelled)
+                        {
+                            rt.ActivePendingSpawns.Remove(pending.ChunkCoord);
+                            rt.CachedBlockedTiles.Remove((pending.TileOrigin, pending.ChunkSize));
+                        }
+                        continue;
+                    }
+
+                    drained += SpawnFeatureSlice(gridUid, grid, rt, pending, 256 - drained, 16.0 - (_timing.RealTime - drainStart).TotalMilliseconds, minCount: 16);
+                    if (pending.NextIndex >= pending.Features.Count)
+                    {
+                        rt.PendingSpawns.Dequeue();
+                        rt.ActivePendingSpawns.Remove(pending.ChunkCoord);
+                        rt.CachedBlockedTiles.Remove((pending.TileOrigin, pending.ChunkSize));
+                    }
+                }
+                continue;
+            }
+
+            // 2. Generate queued chunks synchronously per-chunk, budgeted across ticks so the server never times out.
+            var start = _timing.RealTime;
+            var chunksThisTick = 0;
+            while (job.NextIndex < job.Chunks.Count && chunksThisTick < 16)
+            {
+                if (chunksThisTick > 0 && (_timing.RealTime - start).TotalMilliseconds >= 15.0)
+                    break;
+
+                var coord = job.Chunks[job.NextIndex++];
+                var origin = MedievalChunkConstants.ChunkToTileOrigin(coord, job.ChunkSize);
+                var (_, spawned) = GenerateArea(gridUid, origin, job.ChunkSize, job.ChunkSize);
+                job.GeneratedChunks++;
+                job.SpawnedEntities += spawned;
+                chunksThisTick++;
+            }
+
+            if (job.Chunks.Count > 0)
+            {
+                var pct = (int) ((long) job.NextIndex * 100 / job.Chunks.Count);
+                if (pct >= job.LastLoggedPercent + 10 || job.NextIndex >= job.Chunks.Count)
+                {
+                    job.LastLoggedPercent = (pct / 10) * 10;
+                    _sawmill.Info($"Bake progress: {job.NextIndex}/{job.Chunks.Count} ({pct}%), spawned={job.SpawnedEntities}, elapsed={(_timing.RealTime - job.StartedAt).TotalSeconds:F1}s");
+                }
+            }
+
+            if (job.NextIndex < job.Chunks.Count)
+                continue;
+
+            // 3. Finalize and save standalone YAML map.
+            _bakeJobs.Remove(gridUid);
+            FinalizeBake(job);
+        }
+    }
+
+    private void FinalizeBake(MedievalWorldBakeJob job)
+    {
+        var gridUid = job.GridUid;
+        var mapUid = job.MapUid;
+
+        // Clean runtime-only boundary & storage entities while keeping vanilla MapLight/MapAtmosphere/Gravity/RestrictedRange.
+        if (TryComp<MedievalChunkWorldComponent>(gridUid, out var chunkComp))
+        {
+            if (chunkComp.BoundaryEntity is { } boundary && Exists(boundary))
+                Del(boundary);
+            if (chunkComp.StorageMapUid is { } storage && Exists(storage))
+                Del(storage);
+            chunkComp.BoundaryEntity = null;
+            chunkComp.StorageMapUid = null;
+        }
+
+        if (TryComp<RestrictedRangeComponent>(mapUid, out var restricted))
+        {
+            restricted.BoundaryEntity = EntityUid.Invalid;
+            Dirty(mapUid, restricted);
+        }
+
+        if (job.StripWorldGen)
+        {
+            var toDelete = new List<EntityUid>();
+            var toStripLoaders = new List<EntityUid>();
+            var toStripProtected = new List<EntityUid>();
+            var toStripAnchors = new List<EntityUid>();
+            var toStripAgents = new List<EntityUid>();
+
+            var areaEnum = AllEntityQuery<MedievalChunkStaticAreaComponent, TransformComponent>();
+            while (areaEnum.MoveNext(out var uid, out _, out var xform))
+            {
+                if (xform.MapUid == mapUid)
+                    toDelete.Add(uid);
+            }
+
+            var riverEnum = AllEntityQuery<MedievalRiverAnchorComponent, TransformComponent>();
+            while (riverEnum.MoveNext(out var uid, out _, out var xform))
+            {
+                if (xform.MapUid == mapUid)
+                    toDelete.Add(uid);
+            }
+
+            var bridgeEnum = AllEntityQuery<MedievalBridgeMarkerComponent, TransformComponent>();
+            while (bridgeEnum.MoveNext(out var uid, out _, out var xform))
+            {
+                if (xform.MapUid == mapUid)
+                    toDelete.Add(uid);
+            }
+
+            var loaderEnum = AllEntityQuery<MedievalChunkLoaderComponent, TransformComponent>();
+            while (loaderEnum.MoveNext(out var uid, out _, out var xform))
+            {
+                if (xform.MapUid == mapUid)
+                    toStripLoaders.Add(uid);
+            }
+
+            var protEnum = AllEntityQuery<MedievalChunkProtectedComponent, TransformComponent>();
+            while (protEnum.MoveNext(out var uid, out _, out var xform))
+            {
+                if (xform.MapUid == mapUid)
+                    toStripProtected.Add(uid);
+            }
+
+            var anchorEnum = AllEntityQuery<MedievalChunkSpawnAnchorComponent, TransformComponent>();
+            while (anchorEnum.MoveNext(out var uid, out _, out var xform))
+            {
+                if (xform.MapUid == mapUid)
+                    toStripAnchors.Add(uid);
+            }
+
+            var agentEnum = AllEntityQuery<MedievalChunkBoundaryAgentComponent, TransformComponent>();
+            while (agentEnum.MoveNext(out var uid, out _, out var xform))
+            {
+                if (xform.MapUid == mapUid)
+                    toStripAgents.Add(uid);
+            }
+
+            for (var i = 0; i < toDelete.Count; i++)
+            {
+                if (Exists(toDelete[i]))
+                    Del(toDelete[i]);
+            }
+
+            for (var i = 0; i < toStripLoaders.Count; i++)
+                RemComp<MedievalChunkLoaderComponent>(toStripLoaders[i]);
+            for (var i = 0; i < toStripProtected.Count; i++)
+                RemComp<MedievalChunkProtectedComponent>(toStripProtected[i]);
+            for (var i = 0; i < toStripAnchors.Count; i++)
+                RemComp<MedievalChunkSpawnAnchorComponent>(toStripAnchors[i]);
+            for (var i = 0; i < toStripAgents.Count; i++)
+                RemComp<MedievalChunkBoundaryAgentComponent>(toStripAgents[i]);
+
+            // Remove any stray MedievalWorldAnchorTile left over from earlier savemap/regen runs.
+            var clearedAnchorTiles = 0;
+            if (_gridQuery.TryGetComponent(gridUid, out var grid) &&
+                _tileDefs.TryGetDefinition("MedievalWorldAnchorTile", out var anchorDef))
+            {
+                var anchorCoords = new List<(Vector2i, Tile)>();
+                var hasOtherTile = false;
+                var tileEnum = _mapSystem.GetAllTilesEnumerator(gridUid, grid, ignoreEmpty: true);
+                while (tileEnum.MoveNext(out var tileRef))
+                {
+                    if (tileRef is not { } tr)
+                        continue;
+
+                    if (tr.Tile.TypeId == anchorDef.TileId)
+                        anchorCoords.Add((tr.GridIndices, Tile.Empty));
+                    else
+                        hasOtherTile = true;
+                }
+
+                if (hasOtherTile && anchorCoords.Count > 0)
+                {
+                    _mapSystem.SetTiles(gridUid, grid, anchorCoords);
+                    clearedAnchorTiles = anchorCoords.Count;
+                }
+            }
+
+            RemComp<MedievalWorldGenComponent>(gridUid);
+            RemComp<MedievalChunkWorldComponent>(gridUid);
+            RemComp<MedievalSpaceWorldComponent>(mapUid);
+
+            _sawmill.Info($"Stripped WorldGen/Chunking data (markersDeleted={toDelete.Count}, loaders={toStripLoaders.Count}, protected={toStripProtected.Count}, anchors={toStripAnchors.Count}, agents={toStripAgents.Count}, anchorTiles={clearedAnchorTiles}).");
+        }
+        else if (TryComp<MedievalChunkWorldComponent>(gridUid, out var keepComp))
+        {
+            keepComp.IsInitialized = job.WasChunkWorldInitialized;
+            keepComp.EnableBackgroundPregen = false;
+            keepComp.MappingMode = false;
+            keepComp.SliceExistingOnInit = false;
+            Dirty(gridUid, keepComp);
+        }
+
+        var ok = _mapLoader.TrySaveMap(mapUid, job.ResPath);
+        var elapsed = (_timing.RealTime - job.StartedAt).TotalSeconds;
+        if (ok)
+        {
+            _sawmill.Info($"Bake COMPLETE! Saved standalone map to UserData '{job.ResPath}' (generated={job.GeneratedChunks}, skipped={job.SkippedChunks}, entities={job.SpawnedEntities}, stripWorldGen={job.StripWorldGen}, elapsed={elapsed:F1}s).");
+        }
+        else
+        {
+            _sawmill.Error($"Bake TrySaveMap FAILED for '{job.ResPath}' after {elapsed:F1}s!");
+        }
+    }
+
+    #endregion
 
     #region Public Standalone WorldGen API
 
@@ -185,21 +619,7 @@ public sealed class MedievalWorldGenSystem : EntitySystem
         var runtime = new MedievalWorldGenRuntime(gridUid, config, generator);
         _runtimes[gridUid] = runtime;
 
-        // Immediately query already-initialized static chunks (if Chunking was set up first).
-        var staticEv = new MedievalChunkQueryStaticAreasEvent(gridUid, new List<Vector2>(), new List<Box2>());
-        RaiseLocalEvent(gridUid, ref staticEv, broadcast: true);
-        if (staticEv.StaticHubPositions.Count > 0 || staticEv.StaticChunkBounds.Count > 0)
-        {
-            runtime.RoadNodes.Clear();
-            for (var i = 0; i < staticEv.StaticHubPositions.Count; i++)
-                AddRoadNodeInternal(runtime, staticEv.StaticHubPositions[i]);
-            runtime.StaticChunkBounds.Clear();
-            runtime.StaticChunkBounds.AddRange(staticEv.StaticChunkBounds);
-            runtime.Generator.SetStaticChunkBounds(runtime.StaticChunkBounds);
-        }
-
-        RebuildRiversFromAnchors(gridUid);
-        runtime.Generator.RebuildRoadNetwork(runtime.RoadNodes);
+        SyncRuntimeFromMap(gridUid, runtime);
 
         Dirty(gridUid, comp);
         _sawmill.Info($"Attached MedievalWorldGen on {ToPrettyString(gridUid)} (config={configProtoId}, seed={comp.Seed}, islandR={comp.IslandRadius}).");
@@ -208,7 +628,7 @@ public sealed class MedievalWorldGenSystem : EntitySystem
 
     public EntityUid? FindWorldGenGridOnMap(MapId mapId)
     {
-        var query = EntityQueryEnumerator<MedievalWorldGenComponent, TransformComponent>();
+        var query = AllEntityQuery<MedievalWorldGenComponent, TransformComponent>();
         while (query.MoveNext(out var uid, out _, out var xform))
         {
             if (xform.MapID == mapId)
@@ -285,6 +705,7 @@ public sealed class MedievalWorldGenSystem : EntitySystem
             rt.Generator = CreateGenerator(rt.Config, comp);
             rt.Generator.SetStaticChunkBounds(rt.StaticChunkBounds);
             rt.Generator.SetRiverExclusionZones(rt.RiverExclusionZones);
+            rt.Generator.SetBridgeMarkers(rt.BridgeMarkers);
             rt.Generator.RebuildRiverNetwork(rt.RiverAnchors);
             rt.Generator.RebuildRoadNetwork(rt.RoadNodes);
             InvalidateRuntimeCaches(rt);
@@ -304,6 +725,7 @@ public sealed class MedievalWorldGenSystem : EntitySystem
             rt.Generator = CreateGenerator(rt.Config, comp);
             rt.Generator.SetStaticChunkBounds(rt.StaticChunkBounds);
             rt.Generator.SetRiverExclusionZones(rt.RiverExclusionZones);
+            rt.Generator.SetBridgeMarkers(rt.BridgeMarkers);
             rt.Generator.RebuildRiverNetwork(rt.RiverAnchors);
             rt.Generator.RebuildRoadNetwork(rt.RoadNodes);
             InvalidateRuntimeCaches(rt);
@@ -333,6 +755,7 @@ public sealed class MedievalWorldGenSystem : EntitySystem
             rt.Generator = CreateGenerator(rt.Config, comp);
             rt.Generator.SetStaticChunkBounds(rt.StaticChunkBounds);
             rt.Generator.SetRiverExclusionZones(rt.RiverExclusionZones);
+            rt.Generator.SetBridgeMarkers(rt.BridgeMarkers);
             rt.Generator.RebuildRiverNetwork(rt.RiverAnchors);
             rt.Generator.RebuildRoadNetwork(rt.RoadNodes);
             InvalidateRuntimeCaches(rt);
@@ -383,7 +806,7 @@ public sealed class MedievalWorldGenSystem : EntitySystem
             return 0;
 
         rt.RiverAnchors.Clear();
-        var query = EntityQueryEnumerator<MedievalRiverAnchorComponent, TransformComponent>();
+        var query = AllEntityQuery<MedievalRiverAnchorComponent, TransformComponent>();
         while (query.MoveNext(out _, out var anchor, out var xform))
         {
             if (xform.GridUid != gridUid)
@@ -404,13 +827,34 @@ public sealed class MedievalWorldGenSystem : EntitySystem
         return rt.Generator.RiverSegments.Count;
     }
 
+    public int RebuildBridgeMarkers(EntityUid gridUid)
+    {
+        if (!TryGetRuntime(gridUid, out var rt) || rt == null)
+            return 0;
+
+        rt.BridgeMarkers.Clear();
+        var query = AllEntityQuery<MedievalBridgeMarkerComponent, TransformComponent>();
+        while (query.MoveNext(out _, out var marker, out var xform))
+        {
+            if (xform.GridUid != gridUid)
+                continue;
+
+            rt.BridgeMarkers.Add(new MedievalBridgePointData(marker.Name, xform.LocalPosition, marker.Kind));
+        }
+
+        rt.Generator.SetBridgeMarkers(rt.BridgeMarkers);
+        rt.Generator.RebuildRoadNetwork(rt.RoadNodes);
+        InvalidateRuntimeCaches(rt);
+        return rt.Generator.BridgeCount;
+    }
+
     public void ClearRiverAnchors(EntityUid gridUid)
     {
         if (!TryGetRuntime(gridUid, out var rt) || rt == null)
             return;
 
         var toDelete = new List<EntityUid>();
-        var query = EntityQueryEnumerator<MedievalRiverAnchorComponent, TransformComponent>();
+        var query = AllEntityQuery<MedievalRiverAnchorComponent, TransformComponent>();
         while (query.MoveNext(out var uid, out _, out var xform))
         {
             if (xform.GridUid == gridUid)
@@ -740,6 +1184,15 @@ public sealed class MedievalWorldGenSystem : EntitySystem
         args.Reason = $"Clear (unloaded {sample.Biome}).";
     }
 
+    private void OnChunkQueryPregenBounds(EntityUid uid, MedievalWorldGenComponent comp, ref MedievalChunkQueryPregenBoundsEvent args)
+    {
+        if (!comp.Enabled || args.Handled)
+            return;
+
+        args.Handled = true;
+        args.RadiusTiles = MathF.Max(64f, comp.IslandRadius + 48f);
+    }
+
     private void OnStaticAreasUpdated(EntityUid uid, MedievalWorldGenComponent comp, ref MedievalChunkStaticAreasUpdatedEvent args)
     {
         if (!comp.Enabled || !TryGetRuntime(uid, out var rt) || rt == null)
@@ -755,14 +1208,12 @@ public sealed class MedievalWorldGenSystem : EntitySystem
 
         rt.Generator.SetStaticChunkBounds(rt.StaticChunkBounds);
         RebuildRiversFromAnchors(uid);
-        // Rebuild roads after rivers so extra bridge crossings target the final river network.
-        rt.Generator.RebuildRoadNetwork(rt.RoadNodes);
-        InvalidateRuntimeCaches(rt);
+        RebuildBridgeMarkers(uid);
     }
 
     private void OnQueryCartographerSilhouettes(ref MedievalCartographerQuerySilhouettesEvent args)
     {
-        var query = EntityQueryEnumerator<MedievalWorldGenComponent, TransformComponent>();
+        var query = AllEntityQuery<MedievalWorldGenComponent, TransformComponent>();
         while (query.MoveNext(out var gridUid, out var comp, out var xform))
         {
             if (!comp.Enabled || xform.MapUid != args.MapUid)
@@ -800,8 +1251,7 @@ public sealed class MedievalWorldGenSystem : EntitySystem
             $"WorldGen | Config: {comp.ConfigProto} | Seed: {comp.Seed} | " +
             $"ContinentR: {comp.IslandRadius:F0} | Diff: {rt.Generator.BiomeDiffusionRadiusTiles:F0}t/{rt.Generator.BiomeDiffusionStrength:F2} | Beach: {rt.Generator.BeachMinTiles}-{rt.Generator.BeachMaxTiles} | " +
             $"Coast: {rt.Generator.CoastSandWaterMinTiles}-{rt.Generator.CoastSandWaterMaxTiles}r+{rt.Generator.CoastDeepSeabedTiles}d+{rt.Generator.CoastShallowsWaterTiles}sw+{rt.Generator.CoastShallowsEmptyTiles}se | " +
-            $"RiverB: {rt.Generator.RiverBeachMinTiles}-{rt.Generator.RiverBeachMaxTiles} | RiverW: {rt.Generator.RiverMinWidth:F0}-{rt.Generator.RiverMaxWidth:F0} (Sh:{rt.Generator.RiverShallowMinTiles}-{rt.Generator.RiverShallowMaxTiles}) | " +
-            $"LakeB: {rt.Generator.LakeBeachMinTiles}-{rt.Generator.LakeBeachMaxTiles} (Sh:{rt.Generator.LakeShallowMinTiles}-{rt.Generator.LakeShallowMaxTiles}) | " +
+            $"WaterB: {rt.Generator.RiverBeachMinTiles}-{rt.Generator.RiverBeachMaxTiles} | RiverW: {rt.Generator.RiverMinWidth:F0}-{rt.Generator.RiverMaxWidth:F0} (Sh:{rt.Generator.RiverShallowMinTiles}-{rt.Generator.RiverShallowMaxTiles}) | " +
             $"Rivers: {rt.Generator.ProceduralRiverCountActive}p/{rt.RiverAnchors.Count}a(Capt:{rt.Generator.CapturedTributaryCount}) | Bridges: {rt.Generator.BridgeCount} ({rt.Generator.BridgeMinSpacingChunks:F0}-{rt.Generator.BridgeAvgSpacingChunks:F0}-{rt.Generator.BridgeMaxSpacingChunks:F0}ch) | StaticExcl: {rt.StaticChunkBounds.Count}");
 
         if (rt.ProfileCount > 0)
@@ -865,6 +1315,7 @@ public sealed class MedievalWorldGenSystem : EntitySystem
         var gen = CreateGenerator(config, comp);
         var rt = new MedievalWorldGenRuntime(gridUid, config, gen);
         _runtimes[gridUid] = rt;
+        SyncRuntimeFromMap(gridUid, rt);
         return rt;
     }
 
@@ -887,6 +1338,8 @@ public sealed class MedievalWorldGenSystem : EntitySystem
         var diffusionRadius = comp.BiomeDiffusionRadiusTiles >= 0f ? comp.BiomeDiffusionRadiusTiles : config.BiomeDiffusionRadiusTiles;
         var diffusionStrength = comp.BiomeDiffusionStrength >= 0f ? comp.BiomeDiffusionStrength : config.BiomeDiffusionStrength;
 
+        var imageMaps = MedievalWorldGenImageLoader.LoadFromResources(_res, config, _sawmill);
+
         return new MedievalWorldGenerator(
             config,
             comp.Seed,
@@ -899,7 +1352,8 @@ public sealed class MedievalWorldGenSystem : EntitySystem
             shallowsWater,
             shallowsEmpty,
             diffusionRadius,
-            diffusionStrength);
+            diffusionStrength,
+            imageMaps);
     }
 
     private static void AddRoadNodeInternal(MedievalWorldGenRuntime runtime, Vector2 localPos)

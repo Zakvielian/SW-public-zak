@@ -22,6 +22,55 @@ public sealed partial class MedievalChunkWorldComponent : Component
     [DataField, AutoNetworkedField, ViewVariables(VVAccess.ReadWrite)]
     public int GhostLoadRadius = MedievalChunkConstants.DefaultGhostLoadRadius;
 
+    /// <summary>
+    /// When true, chunks never unload and ghosts use <see cref="MappingGhostLoadRadius"/>
+    /// so mappers can preview generated terrain while authoring Static chunks on a paused map.
+    /// Always saved as false on clean gameplay maps via mwgen_savemap.
+    /// </summary>
+    [DataField, AutoNetworkedField, ViewVariables(VVAccess.ReadWrite)]
+    public bool MappingMode;
+
+    /// <summary>
+    /// Expanded ghost chunk load radius active while <see cref="MappingMode"/> is true.
+    /// </summary>
+    [DataField, AutoNetworkedField, ViewVariables(VVAccess.ReadWrite)]
+    public int MappingGhostLoadRadius = 4;
+
+    /// <summary>
+    /// Master toggle for chunk unloading/parking.
+    /// Defaults to false: chunks generate progressively on demand (and optionally via background pregen)
+    /// and stay loaded permanently, avoiding parking stalls, lost projectiles, and empty-grid edge cases.
+    /// Set to true if profiling shows memory/EntityQuery pressure requires dynamic unloading.
+    /// </summary>
+    [DataField, AutoNetworkedField, ViewVariables(VVAccess.ReadWrite)]
+    public bool EnableChunkUnload;
+
+    /// <summary>
+    /// When true (and <see cref="EnableChunkUnload"/> is false), progressively generates remaining chunks
+    /// outward from <see cref="WorldOrigin"/> in the background whenever no player-demand chunks are queued.
+    /// </summary>
+    [DataField, AutoNetworkedField, ViewVariables(VVAccess.ReadWrite)]
+    public bool EnableBackgroundPregen = true;
+
+    /// <summary>
+    /// Maximum number of chunks generated per tick by background progressive pregen.
+    /// </summary>
+    [DataField, ViewVariables(VVAccess.ReadWrite)]
+    public int PregenMaxChunksPerTick = 1;
+
+    /// <summary>
+    /// Soft millisecond budget per tick for background progressive pregen.
+    /// </summary>
+    [DataField, ViewVariables(VVAccess.ReadWrite)]
+    public float PregenMsBudget = 2.0f;
+
+    /// <summary>
+    /// Maximum radius in tiles from <see cref="WorldOrigin"/> for background progressive pregen.
+    /// 0 = auto-query world generator bounds (capped at 1280t radius / 2560t diameter to avoid accidental huge maps).
+    /// </summary>
+    [DataField, ViewVariables(VVAccess.ReadWrite)]
+    public float PregenRadius;
+
     [DataField, AutoNetworkedField, ViewVariables(VVAccess.ReadWrite)]
     public float UnloadDelaySeconds = MedievalChunkConstants.DefaultUnloadDelaySeconds;
 
@@ -73,6 +122,13 @@ public sealed partial class MedievalChunkWorldComponent : Component
     /// </summary>
     [DataField]
     public bool SliceExistingOnInit = true;
+
+    /// <summary>
+    /// Persisted coordinates of Static (mapper-owned) chunks so savemap/reload preserves them
+    /// even when <see cref="IsInitialized"/> is already true.
+    /// </summary>
+    [DataField]
+    public List<Vector2i> StaticChunks = new();
 
     /// <summary>
     /// Dedicated paused holding map used to park entities whose EntityUid must stay alive across chunk unloads.

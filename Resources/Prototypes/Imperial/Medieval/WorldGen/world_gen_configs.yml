@@ -1,25 +1,19 @@
+# Saved by SPWorldGen (linked to MedievalWorldGenerator.cs)
 - type: medievalWorldGenConfig
   id: MedievalDefaultWorldGen
 
-  # Strict outer island radius (orange debug ring).
-  # Land, beach, AND all coastal water bands ALWAYS stay strictly inside this circle!
-  islandRadius: 768
+  # Strict outer continent radius (orange debug ring).
+  islandRadius: 1000
   islandCoastWidth: 120
   continentEllipticity: 0.12
   continentPeninsulaStrength: 0.14
-  continentBayDepth: 0.10
+  continentBayDepth: 0.1
   continentDetailAmplitude: 0.05
   islandWarpAmplitude: 140
   islandWarpFrequency: 0.0022
   coastBandNoiseFrequency: 0.03
 
-  # Exact layered continent coastline transition (all widths in tiles):
-  # 1) Dry beach (sand on normal/warm, FloorCave on cold): 3..7 tiles inward from shoreline
-  # 2) River water (FloorWaterEntity) over sand (FloorDesert): 2..3 tiles outward from shoreline
-  # 3) Deep water (MedievalWaterDeepDarkEntity) over InvisibleFloorSpace: 1 tile
-  # 4) Deep water over InvisibleFloorSpace: 2 tiles
-  # 5) Empty shallow InvisibleFloorSpace (no water entity, outermost edge): 1 tile
-  # 6) Open sea (pure Space, 0 water entities)
+  # Exact layered continent coastline transition (in tiles):
   beachMinTiles: 3
   beachMaxTiles: 7
   coastSandWaterMinTiles: 2
@@ -28,31 +22,20 @@
   coastShallowsWaterTiles: 2
   coastShallowsEmptyTiles: 1
 
-  # River beach & depth transition:
-  # - River beach: 1..2 tiles (sand on normal/warm, FloorCave on cold)
-  # - Shallow river edge (FloorWaterEntity): 2..3 tiles from bank
-  # - Deeper center uses MedievalWaterDeepDarkEntity (and exits cleanly through continent beach)
+  # Water obstacles (rivers & painted lakes) beach & depth transition:
   riverBeachMinTiles: 1
   riverBeachMaxTiles: 2
   riverShallowMinTiles: 2
   riverShallowMaxTiles: 3
 
-  # Lake beach & depth transition (separate settings, copied from river defaults):
-  lakeBeachMinTiles: 1
-  lakeBeachMaxTiles: 2
-  lakeShallowMinTiles: 2
-  lakeShallowMaxTiles: 3
-
-  # Biome region size limits (jittered Voronoi regions prevent tiny isolated biome specks)
+  # Biome region size limits & border diffusion:
   biomeMinSizeTiles: 48
   biomeMaxSizeTiles: 160
-
-  # Smooth biome border diffusion (0 radius or 0 strength = crisp border)
-  biomeDiffusionRadiusTiles: 14
-  biomeDiffusionStrength: 0.85
+  biomeDiffusionRadiusTiles: 16
+  biomeDiffusionStrength: 0.2
   biomeDiffusionNoiseFrequency: 0.18
 
-  # Multi-noise layers & 5 temperature bands (VeryCold -> Cold -> Normal -> Warm -> VeryWarm)
+  # Multi-noise layers & 5 temperature bands:
   continentalFrequency: 0.0022
   elevationFrequency: 0.0045
   elevationOctaves: 4
@@ -67,25 +50,20 @@
   hillsThreshold: 0.36
   mountainThreshold: 0.64
 
-  # Rivers & Lakes
-  enableRivers: true
+  # Water obstacles (rivers & painted lakes)
+  enableRivers: false
   enableAuthoredRivers: true
   enableProceduralRiverCapture: true
-  proceduralRiverCount: 3
+  proceduralRiverCount: 7
   riverMinWidth: 6
-  riverMaxWidth: 14
-  riverMeanderStrength: 1.0
-  riverStaticChunkPadding: 3
+  riverMaxWidth: 13
+  riverMeanderStrength: 1
+  riverStaticChunkPadding: 4.5
   riverFrequency: 0.0028
   riverRidgeThreshold: 0.945
 
-  enableLakes: true
-  lakeFrequency: 0.0055
-  lakeNoiseThreshold: -0.34
-  lakeMaxElevation: 0.22
-
-  # Organic MST road network connecting static hubs + auto bridges over water
-  enableRoads: true
+  # Organic MST road network & bridges:
+  enableRoads: false
   enableBridges: true
   roadWidth: 3.2
   bridgeWidth: 3.6
@@ -94,8 +72,9 @@
   generateDefaultRoadLoop: true
   roadTile: FloorDirt
   roadEdgeTile: MedievalFloorStone2
-  bridgeMinSpacingChunks: 4
-  bridgeAvgSpacingChunks: 8
+  bridgesOnlyOnRoadsOrMarkers: true
+  bridgeMinSpacingChunks: 10
+  bridgeAvgSpacingChunks: 12
   bridgeMaxSpacingChunks: 12
   bridgeMaxSpanTiles: 28
   bridgeCurvatureTiles: 1.5
@@ -111,14 +90,29 @@
   bridgeRailingUnderlayEntity: FloorWaterFakeEntity
   bridgeWaterEdgeTile: FloorSandDesert
 
-  # Per-biome YAML definitions (edit biomes.yml to customize tiles, water, and allowed objects)
+  # Manual image maps (optional PNG layers shared with SPWorldGen):
+  continentMaskPath: /WorldGen/Maps/MedievalDefaultWorldGen_continent_mask.png
+  continentMaskThreshold: 0.5
+  continentMaskEdgeWarp: 10
+  heightmapPath: /WorldGen/Maps/MedievalDefaultWorldGen_heightmap.png
+  heightmapBlend: 0.85
+  biomeMapPath: /WorldGen/Maps/MedievalDefaultWorldGen_biome_map.png
+  biomeMapEnabled: true
+  riverMaskPath: /WorldGen/Maps/MedievalDefaultWorldGen_river_mask.png
+  riverMaskThreshold: 0.5
+  riverMaskEnabled: true
+  roadMaskPath: /WorldGen/Maps/MedievalDefaultWorldGen_road_mask.png
+  roadMaskThreshold: 0.5
+  roadMaskEnabled: true
+  paintedRoadAutoBridges: true
+
+  # Per-biome YAML definitions:
   enableFeatures: true
   biomes:
     DeepOcean: BiomeDeepOcean
     Beach: BiomeBeach
     RockyBeach: BiomeRockyBeach
     River: BiomeRiver
-    Lake: BiomeLake
     Snow: BiomeSnow
     Tundra: BiomeTundra
     Taiga: BiomeTaiga
@@ -131,6 +125,15 @@
     Badlands: BiomeBadlands
     Desert: BiomeDesert
 
-  # Optional .yml structure presets (see poi_presets.yml)
   fixedPois: []
   randomPois: []
+
+  staticZones: []
+  riverExclusionZones: []
+  roadTargetPoints: []
+  roadLinks: []
+  blockedRoadLinks: []
+  bridgePoints: []
+  coverageZones: []
+  ambientLayers: []
+  spawnCurves: []

@@ -101,7 +101,7 @@ public sealed class MedievalSpaceWorldSystem : EntitySystem
 
         if (comp.DisableWorldGridAtmosSimulation)
         {
-            var query = EntityQueryEnumerator<MapGridComponent, TransformComponent>();
+            var query = AllEntityQuery<MapGridComponent, TransformComponent>();
             while (query.MoveNext(out var gridUid, out _, out var xform))
             {
                 if (xform.MapUid == mapUid)

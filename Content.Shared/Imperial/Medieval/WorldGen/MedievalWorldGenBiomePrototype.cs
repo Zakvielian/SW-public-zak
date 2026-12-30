@@ -3,6 +3,23 @@ using Robust.Shared.Prototypes;
 namespace Content.Shared.Imperial.Medieval.WorldGen;
 
 /// <summary>
+/// Single weighted tile variation inside a biome (allows any number of floor tile variants with individual frequencies).
+/// </summary>
+[DataDefinition]
+public sealed partial class MedievalBiomeTileVariant
+{
+    [DataField(required: true)]
+    public string Tile = "FloorPlanetGrass";
+
+    /// <summary>
+    /// Frequency (0..1) relative to the biome's base tile. If the sum across all variants exceeds 1.0,
+    /// chances are normalized automatically as relative weights.
+    /// </summary>
+    [DataField]
+    public float Chance = 0.25f;
+}
+
+/// <summary>
 /// Defines a single configurable environment object rule for a biome (trees, rocks, bushes, cacti, ruins, etc.).
 /// </summary>
 [DataDefinition]
@@ -95,6 +112,13 @@ public sealed partial class MedievalWorldGenBiomePrototype : IPrototype
 
     [DataField]
     public float VariantChance = 0.35f;
+
+    /// <summary>
+    /// Optional list of multiple tile variations with individual frequencies.
+    /// When non-empty, supersedes <see cref="VariantTile"/> / <see cref="VariantChance"/>.
+    /// </summary>
+    [DataField]
+    public List<MedievalBiomeTileVariant> TileVariants = new();
 
     [DataField]
     public string? WaterEntity;

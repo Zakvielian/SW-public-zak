@@ -26,6 +26,7 @@ namespace Content.Server.Imperial.Medieval.WorldGen;
 public sealed class MedievalWorldGenerator
 {
     public readonly MedievalWorldGenConfigPrototype Config;
+    public readonly MedievalWorldGenImageMaps? ImageMaps;
     public readonly int Seed;
     public readonly Vector2 WorldOrigin;
     public readonly float IslandRadius;
@@ -53,11 +54,6 @@ public sealed class MedievalWorldGenerator
 
     private const float BridgeSpacingTilesPerChunk = 16f;
 
-    public readonly int LakeBeachMinTiles;
-    public readonly int LakeBeachMaxTiles;
-    public readonly int LakeShallowMinTiles;
-    public readonly int LakeShallowMaxTiles;
-
     public readonly int BiomeMinSizeTiles;
     public readonly int BiomeMaxSizeTiles;
     public readonly float BiomeDiffusionRadiusTiles;
@@ -70,11 +66,7 @@ public sealed class MedievalWorldGenerator
     public int MaxOuterWaterBand =>
         CoastSandWaterMaxTiles + CoastDeepSeabedTiles + CoastShallowsWaterTiles + CoastShallowsEmptyTiles;
     private int CoastHaloPad => Math.Clamp(Math.Max(BeachMaxTiles, MaxOuterWaterBand), 0, 14);
-    private int WaterHaloPad => Math.Clamp(
-        Math.Max(
-            Math.Max(RiverBeachMaxTiles, LakeBeachMaxTiles),
-            Math.Max(RiverShallowMaxTiles, LakeShallowMaxTiles) + 1),
-        0, 12);
+    private int WaterHaloPad => Math.Clamp(Math.Max(RiverBeachMaxTiles, RiverShallowMaxTiles + 1), 0, 12);
     private readonly float _maxLandRadius;
     private readonly float _safeInnerRadius;
     private readonly float _continentCos;
@@ -99,24 +91,39 @@ public sealed class MedievalWorldGenerator
     private readonly FastNoiseLite _humidityNoise;
     private readonly FastNoiseLite _riverNoise;
     private readonly FastNoiseLite _riverMeanderNoise;
-    private readonly FastNoiseLite _lakeNoise;
     private readonly FastNoiseLite _roadWarpNoise;
 
     private readonly Dictionary<MedievalWorldGenBiome, MedievalWorldGenBiomePrototype> _biomes = new();
     private readonly List<MedievalRoadSegment> _roadSegments = new();
+    private readonly List<MedievalRoadEdgeInfo> _roadEdges = new();
     private readonly List<MedievalBridgePlacement> _bridges = new();
-    private readonly List<Box2> _staticChunkBounds = new();
+    private readonly List<MedievalWorldGenZone> _configStaticZones = new();
+    private readonly List<MedievalWorldGenZone> _runtimeStaticZones = new();
+    private readonly List<MedievalWorldGenZone> _staticChunkZones = new();
+    private readonly List<MedievalWorldGenZone> _configRiverExclusions = new();
+    private readonly List<MedievalWorldGenZone> _runtimeRiverExclusions = new();
+    private readonly List<MedievalWorldGenZone> _riverExclusionZoneShapes = new();
     private readonly List<Box2> _riverExclusionZones = new();
+    private readonly List<MedievalBridgePointData> _runtimeBridgeMarkers = new();
     private readonly List<List<MedievalRiverSegment>> _procRiverGroups = new();
     private readonly List<MedievalRiverSegment> _procRiverSegments = new();
     private readonly List<MedievalRiverSegment> _authoredRiverSegments = new();
     private readonly List<MedievalRiverSegment> _riverSegments = new();
     private readonly List<MedievalRiverNodeData> _cachedAnchors = new();
+    private readonly List<(MedievalCoverageZoneEntry Zone, List<Vector2i> Points)> _coveragePlacements = new();
+    private readonly List<(MedievalAmbientLayerEntry Layer, List<Vector2i> ActivePoints, List<Vector2i> SuppressedPoints, List<Vector2i> DisabledPoints)> _ambientPlacements = new();
+    private readonly List<(MedievalSpawnCurveEntry Curve, List<(Vector2i Tile, string Proto)> Points)> _spawnCurvePlacements = new();
 
     public IReadOnlyList<MedievalRoadSegment> RoadSegments => _roadSegments;
+    public IReadOnlyList<MedievalRoadEdgeInfo> RoadEdges => _roadEdges;
     public IReadOnlyList<MedievalBridgePlacement> Bridges => _bridges;
     public IReadOnlyList<MedievalRiverSegment> RiverSegments => _riverSegments;
     public IReadOnlyList<Box2> RiverExclusionZones => _riverExclusionZones;
+    public IReadOnlyList<MedievalWorldGenZone> StaticChunkZones => _staticChunkZones;
+    public IReadOnlyList<MedievalWorldGenZone> RiverExclusionZoneShapes => _riverExclusionZoneShapes;
+    public IReadOnlyList<(MedievalCoverageZoneEntry Zone, List<Vector2i> Points)> CoveragePlacements => _coveragePlacements;
+    public IReadOnlyList<(MedievalAmbientLayerEntry Layer, List<Vector2i> ActivePoints, List<Vector2i> SuppressedPoints, List<Vector2i> DisabledPoints)> AmbientPlacements => _ambientPlacements;
+    public IReadOnlyList<(MedievalSpawnCurveEntry Curve, List<(Vector2i Tile, string Proto)> Points)> SpawnCurvePlacements => _spawnCurvePlacements;
     public int ProceduralRiverCountActive => _procRiverGroups.Count;
     public int BridgeCount => _bridges.Count;
     public int CapturedTributaryCount { get; private set; }
@@ -133,9 +140,11 @@ public sealed class MedievalWorldGenerator
         int? coastShallowsWaterOverride = null,
         int? coastShallowsEmptyOverride = null,
         float? biomeDiffusionRadiusOverride = null,
-        float? biomeDiffusionStrengthOverride = null)
+        float? biomeDiffusionStrengthOverride = null,
+        MedievalWorldGenImageMaps? imageMaps = null)
     {
         Config = config;
+        ImageMaps = imageMaps;
         Seed = seed;
         WorldOrigin = worldOrigin;
         IslandRadius = MathF.Max(24f, islandRadiusOverride ?? config.IslandRadius);
@@ -161,11 +170,6 @@ public sealed class MedievalWorldGenerator
         BridgeMaxSpanTiles = MathF.Max(8f, config.BridgeMaxSpanTiles);
         BridgeCurvatureTiles = MathF.Max(0f, config.BridgeCurvatureTiles);
 
-        LakeBeachMinTiles = Math.Max(0, config.LakeBeachMinTiles);
-        LakeBeachMaxTiles = Math.Max(LakeBeachMinTiles, config.LakeBeachMaxTiles);
-        LakeShallowMinTiles = Math.Max(0, config.LakeShallowMinTiles);
-        LakeShallowMaxTiles = Math.Max(LakeShallowMinTiles, config.LakeShallowMaxTiles);
-
         BiomeMinSizeTiles = Math.Max(8, config.BiomeMinSizeTiles);
         BiomeMaxSizeTiles = Math.Max(BiomeMinSizeTiles, config.BiomeMaxSizeTiles);
         BiomeDiffusionRadiusTiles = MathF.Max(0f, biomeDiffusionRadiusOverride ?? config.BiomeDiffusionRadiusTiles);
@@ -184,7 +188,9 @@ public sealed class MedievalWorldGenerator
         _continentBayDepth = Math.Clamp(config.ContinentBayDepth, 0f, 0.60f);
         _continentDetailAmplitude = Math.Clamp(config.ContinentDetailAmplitude, 0f, 0.25f);
         var maxCarve = Math.Clamp(_continentPeninsulaStrength + _continentBayDepth + _continentDetailAmplitude, 0f, 0.45f);
-        _safeInnerRadius = _maxLandRadius * (1f - _continentEllipticity) * (1f - maxCarve);
+        _safeInnerRadius = imageMaps?.HasContinentMask == true
+            ? 0f
+            : _maxLandRadius * (1f - _continentEllipticity) * (1f - maxCarve);
 
         foreach (var (k, v) in biomeProtos)
             _biomes[k] = v;
@@ -206,13 +212,805 @@ public sealed class MedievalWorldGenerator
         _humidityNoise = CreateFbm(seed + 606, config.HumidityFrequency, 2);
         _riverNoise = CreateFbm(seed + 707, config.RiverFrequency, 3);
         _riverMeanderNoise = CreateFbm(seed + 719, 4.2f * invR, 3);
-        _lakeNoise = CreateFbm(seed + 808, config.LakeFrequency, 2);
         _roadWarpNoise = CreateFbm(seed + 909, config.RoadWarpFrequency, 2);
 
-        // Build rivers first so road generation can route extra river-crossing links scaled by BridgeFrequencyMultiplier.
+        // Load authored static zones and dedicated river-exclusion zones directly from config prototype.
+        for (var i = 0; i < config.StaticZones.Count; i++)
+        {
+            var z = config.StaticZones[i];
+            if (TryCreateZone(z, out var zone))
+                _configStaticZones.Add(zone);
+        }
+
+        for (var i = 0; i < config.RiverExclusionZones.Count; i++)
+        {
+            var z = config.RiverExclusionZones[i];
+            if (TryCreateZone(z, out var zone))
+                _configRiverExclusions.Add(zone);
+        }
+
+        RebuildMergedZones();
+
+        // Build rivers first so road generation can route bridges at every road-river crossing.
         RebuildProceduralRivers();
         MergeRiverSegments();
         RebuildRoadNetwork(Array.Empty<Vector2>());
+        RebuildCoveragePlacements();
+        RebuildAmbientPlacements();
+        RebuildSpawnCurvePlacements();
+    }
+
+    public void RebuildCoveragePlacements()
+    {
+        _coveragePlacements.Clear();
+        for (var i = 0; i < Config.CoverageZones.Count; i++)
+        {
+            var cz = Config.CoverageZones[i];
+            var pts = ComputeCoveragePlacements(cz, cz.AvoidWater ? IsTileWaterForCoverage : null);
+            _coveragePlacements.Add((cz, pts));
+        }
+    }
+
+    /// <summary>
+    /// Computes deterministic world-anchored hexagonal disk-covering emitter positions for every painted
+    /// ambient layer mask, enforcing <c>Enabled</c>, <c>AvoidWater</c>, <c>DisabledEmitters</c>, and
+    /// <c>ExclusiveGroup</c>/<c>Priority</c> overlap suppression.
+    /// </summary>
+    public void RebuildAmbientPlacements()
+    {
+        _ambientPlacements.Clear();
+        if (Config.AmbientLayers.Count == 0)
+            return;
+
+        const int maxPerLayer = 2000;
+        var radius = _maxLandRadius;
+        if (radius <= 0.1f)
+            return;
+
+        // Precompute active exclusive layers once for fast overlap suppression checks.
+        var activeLayers = new List<(int Index, MedievalAmbientLayerEntry Layer, string Group, float Threshold)>();
+        if (ImageMaps?.AmbientMasks != null)
+        {
+            for (var i = 0; i < Config.AmbientLayers.Count; i++)
+            {
+                var l = Config.AmbientLayers[i];
+                if (!l.Enabled || string.IsNullOrWhiteSpace(l.Id) || !ImageMaps.HasAmbientMask(l.Id))
+                    continue;
+                var grp = (l.ExclusiveGroup ?? string.Empty).Trim();
+                if (grp.Length > 0)
+                    activeLayers.Add((i, l, grp, Math.Clamp(l.Threshold, 0.05f, 0.95f)));
+            }
+        }
+
+        for (var i = 0; i < Config.AmbientLayers.Count; i++)
+        {
+            var layer = Config.AmbientLayers[i];
+            var activePts = new List<Vector2i>();
+            var suppressedPts = new List<Vector2i>();
+            var disabledPts = new List<Vector2i>();
+
+            if (!layer.Enabled ||
+                string.IsNullOrWhiteSpace(layer.Id) ||
+                ImageMaps?.AmbientMasks == null ||
+                !ImageMaps.AmbientMasks.TryGetValue(layer.Id, out var mask) ||
+                mask.Data.Length == 0 || mask.Width <= 0 || mask.Height <= 0)
+            {
+                _ambientPlacements.Add((layer, activePts, suppressedPts, disabledPts));
+                continue;
+            }
+
+            var thr = Math.Clamp(layer.Threshold, 0.05f, 0.95f);
+            var thrByte = Math.Max(1, (int) MathF.Floor(thr * 255f) - 1);
+            var w = mask.Width;
+            var h = mask.Height;
+            var data = mask.Data;
+
+            var minPxX = w;
+            var maxPxX = -1;
+            var minPxY = h;
+            var maxPxY = -1;
+            for (var py = 0; py < h; py++)
+            {
+                var row = py * w;
+                for (var px = 0; px < w; px++)
+                {
+                    if (data[row + px] < thrByte)
+                        continue;
+                    if (px < minPxX) minPxX = px;
+                    if (px > maxPxX) maxPxX = px;
+                    if (py < minPxY) minPxY = py;
+                    if (py > maxPxY) maxPxY = py;
+                }
+            }
+
+            if (maxPxX < minPxX || maxPxY < minPxY)
+            {
+                _ambientPlacements.Add((layer, activePts, suppressedPts, disabledPts));
+                continue;
+            }
+
+            // Convert mask bbox (row 0 = +Y / North) to world space padded by 1 texel for bilinear edges.
+            var invW = 1f / Math.Max(1, w - 1);
+            var invH = 1f / Math.Max(1, h - 1);
+            var uMin = Math.Max(0, minPxX - 1) * invW;
+            var uMax = Math.Min(w - 1, maxPxX + 1) * invW;
+            var vMin = Math.Max(0, minPxY - 1) * invH;
+            var vMax = Math.Min(h - 1, maxPxY + 1) * invH;
+
+            var minWX = WorldOrigin.X + (uMin - 0.5f) * 2f * radius;
+            var maxWX = WorldOrigin.X + (uMax - 0.5f) * 2f * radius;
+            var maxWY = WorldOrigin.Y + (0.5f - vMin) * 2f * radius;
+            var minWY = WorldOrigin.Y + (0.5f - vMax) * 2f * radius;
+
+            var disabledSet = new HashSet<(int X, int Y)>();
+            for (var di = 0; di < layer.DisabledEmitters.Count; di++)
+            {
+                var de = layer.DisabledEmitters[di];
+                disabledSet.Add((de.X, de.Y));
+            }
+
+            var myGroup = (layer.ExclusiveGroup ?? string.Empty).Trim();
+            List<(MedievalAmbientLayerEntry Layer, float Threshold)>? higherCompetitors = null;
+            if (myGroup.Length > 0)
+            {
+                for (var oi = 0; oi < activeLayers.Count; oi++)
+                {
+                    var other = activeLayers[oi];
+                    if (other.Index == i || !string.Equals(other.Group, myGroup, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    // Higher Priority wins; ties broken by earlier layer index.
+                    if (other.Layer.Priority > layer.Priority ||
+                        (other.Layer.Priority == layer.Priority && other.Index < i))
+                    {
+                        higherCompetitors ??= new List<(MedievalAmbientLayerEntry, float)>();
+                        higherCompetitors.Add((other.Layer, other.Threshold));
+                    }
+                }
+            }
+
+            var r = MathF.Max(1f, layer.Radius);
+            var overlap = Math.Clamp(layer.OverlapFactor, 0.45f, 1.6f);
+            var dx = MathF.Sqrt(3f) * r * overlap;
+            var dy = 1.5f * r * overlap;
+
+            // World-anchored hex grid so painting new areas does not shift existing emitter dots.
+            var rowStart = (int) MathF.Floor(minWY / dy) - 1;
+            var rowEnd = (int) MathF.Ceiling(maxWY / dy) + 1;
+            var totalFound = 0;
+
+            for (var rowIdx = rowStart; rowIdx <= rowEnd && totalFound < maxPerLayer; rowIdx++)
+            {
+                var cy = rowIdx * dy;
+                var xShift = (rowIdx & 1) != 0 ? dx * 0.5f : 0f;
+                var colStart = (int) MathF.Floor((minWX - xShift) / dx) - 1;
+                var colEnd = (int) MathF.Ceiling((maxWX - xShift) / dx) + 1;
+
+                for (var colIdx = colStart; colIdx <= colEnd && totalFound < maxPerLayer; colIdx++)
+                {
+                    var cx = colIdx * dx + xShift;
+                    var pt = new Vector2i((int) MathF.Floor(cx), (int) MathF.Floor(cy));
+                    var rel = new Vector2(pt.X + 0.5f, pt.Y + 0.5f) - WorldOrigin;
+                    if (ImageMaps.SampleAmbientMask01(layer.Id, rel, radius) < thr)
+                        continue;
+                    if (layer.AvoidWater && IsTileWaterForCoverage(pt))
+                        continue;
+
+                    totalFound++;
+                    if (disabledSet.Contains((pt.X, pt.Y)))
+                    {
+                        disabledPts.Add(pt);
+                        continue;
+                    }
+
+                    var isSuppressed = false;
+                    if (higherCompetitors != null)
+                    {
+                        for (var ci = 0; ci < higherCompetitors.Count; ci++)
+                        {
+                            var comp = higherCompetitors[ci];
+                            if (ImageMaps.SampleAmbientMask01(comp.Layer.Id, rel, radius) >= comp.Threshold)
+                            {
+                                isSuppressed = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (isSuppressed)
+                        suppressedPts.Add(pt);
+                    else
+                        activePts.Add(pt);
+                }
+            }
+
+            _ambientPlacements.Add((layer, activePts, suppressedPts, disabledPts));
+        }
+    }
+
+    public void RebuildSpawnCurvePlacements()
+    {
+        _spawnCurvePlacements.Clear();
+        for (var i = 0; i < Config.SpawnCurves.Count; i++)
+        {
+            var curve = Config.SpawnCurves[i];
+            if (!curve.Enabled || curve.Nodes.Count < 2)
+            {
+                _spawnCurvePlacements.Add((curve, new List<(Vector2i, string)>()));
+                continue;
+            }
+            var pts = ComputeSpawnCurvePlacements(curve, Seed, curve.AvoidWater ? IsTileWaterForCoverage : null);
+            _spawnCurvePlacements.Add((curve, pts));
+        }
+    }
+
+    /// <summary>
+    /// Samples upright (unrotated) prototype spawn positions along an open or closed cubic Bezier curve:
+    /// - Kind == "LocationLine": single prototype placed continuously on every 4-connected tile with zero gaps.
+    /// - Kind == "Spawn": weighted prototype variants spaced along arc length with optional spacing jitter and lateral offsets.
+    /// </summary>
+    public static List<(Vector2i Tile, string Proto)> ComputeSpawnCurvePlacements(
+        MedievalSpawnCurveEntry curve,
+        int seed = 0,
+        Func<Vector2i, bool>? isBlocked = null)
+    {
+        var result = new List<(Vector2i Tile, string Proto)>();
+        var nodes = curve.Nodes;
+        var n = nodes.Count;
+        if (n < 2)
+            return result;
+
+        var isLocationLine = string.Equals(curve.Kind, "LocationLine", StringComparison.OrdinalIgnoreCase);
+        var segCount = curve.Closed ? n : n - 1;
+
+        if (isLocationLine)
+        {
+            const int maxLineTiles = 4000;
+            var proto = (curve.PrototypeId ?? string.Empty).Trim();
+            var seenLine = new HashSet<(int X, int Y)>();
+            var hasPrev = false;
+            var prevX = 0;
+            var prevY = 0;
+
+            void AddLineTile(int tx, int ty)
+            {
+                if (result.Count >= maxLineTiles)
+                    return;
+                if (!seenLine.Add((tx, ty)))
+                    return;
+                var tile = new Vector2i(tx, ty);
+                if (isBlocked != null && isBlocked(tile))
+                    return;
+                result.Add((tile, proto));
+            }
+
+            void EmitLine4Connected(int x0, int y0, int x1, int y1)
+            {
+                // 4-connected supercover step: diagonal moves always insert a cardinal bridge tile
+                // so players cannot squeeze diagonally through a location boundary line.
+                var x = x0;
+                var y = y0;
+                var dx = Math.Abs(x1 - x0);
+                var dy = Math.Abs(y1 - y0);
+                var sx = x0 < x1 ? 1 : -1;
+                var sy = y0 < y1 ? 1 : -1;
+                var err = dx - dy;
+
+                AddLineTile(x, y);
+                while ((x != x1 || y != y1) && result.Count < maxLineTiles)
+                {
+                    var e2 = err * 2;
+                    if (e2 > -dy && e2 < dx)
+                    {
+                        // About to step diagonally: emit a cardinal tile first to guarantee 4-connectivity.
+                        AddLineTile(x + sx, y);
+                        err -= dy;
+                        x += sx;
+                        err += dx;
+                        y += sy;
+                        AddLineTile(x, y);
+                    }
+                    else if (e2 > -dy)
+                    {
+                        err -= dy;
+                        x += sx;
+                        AddLineTile(x, y);
+                    }
+                    else
+                    {
+                        err += dx;
+                        y += sy;
+                        AddLineTile(x, y);
+                    }
+                }
+            }
+
+            for (var si = 0; si < segCount && result.Count < maxLineTiles; si++)
+            {
+                var a = nodes[si];
+                var b = nodes[(si + 1) % n];
+                var p0 = new Vector2(a.X, a.Y);
+                var p1 = new Vector2(a.X + a.OutDx, a.Y + a.OutDy);
+                var p2 = new Vector2(b.X + b.InDx, b.Y + b.InDy);
+                var p3 = new Vector2(b.X, b.Y);
+                var approx = Vector2.Distance(p0, p1) + Vector2.Distance(p1, p2) + Vector2.Distance(p2, p3);
+                var steps = Math.Clamp((int) MathF.Ceiling(approx * 2f), 16, 400);
+
+                for (var k = si == 0 ? 0 : 1; k <= steps && result.Count < maxLineTiles; k++)
+                {
+                    var t = (float) k / steps;
+                    var mt = 1f - t;
+                    var pt = mt * mt * mt * p0 +
+                             3f * mt * mt * t * p1 +
+                             3f * mt * t * t * p2 +
+                             t * t * t * p3;
+                    var tx = (int) MathF.Floor(pt.X);
+                    var ty = (int) MathF.Floor(pt.Y);
+                    if (!hasPrev)
+                    {
+                        AddLineTile(tx, ty);
+                        hasPrev = true;
+                    }
+                    else if (tx != prevX || ty != prevY)
+                    {
+                        EmitLine4Connected(prevX, prevY, tx, ty);
+                    }
+                    prevX = tx;
+                    prevY = ty;
+                }
+            }
+
+            return result;
+        }
+
+        // Kind == "Spawn": build weighted prototype variant list.
+        var variants = new List<(string Proto, float Weight)>();
+        var totalWeight = 0f;
+        for (var vi = 0; vi < curve.Variants.Count; vi++)
+        {
+            var v = curve.Variants[vi];
+            if (string.IsNullOrWhiteSpace(v.PrototypeId) || v.Weight <= 0f)
+                continue;
+            variants.Add((v.PrototypeId.Trim(), v.Weight));
+            totalWeight += v.Weight;
+        }
+
+        if (variants.Count == 0 && !string.IsNullOrWhiteSpace(curve.PrototypeId))
+        {
+            variants.Add((curve.PrototypeId.Trim(), 1f));
+            totalWeight = 1f;
+        }
+
+        const int maxPerCurve = 2000;
+        var polyPts = new List<Vector2>();
+        var polyLen = new List<float>();
+        var totalLen = 0f;
+
+        for (var si = 0; si < segCount; si++)
+        {
+            var a = nodes[si];
+            var b = nodes[(si + 1) % n];
+            var p0 = new Vector2(a.X, a.Y);
+            var p1 = new Vector2(a.X + a.OutDx, a.Y + a.OutDy);
+            var p2 = new Vector2(b.X + b.InDx, b.Y + b.InDy);
+            var p3 = new Vector2(b.X, b.Y);
+            var approx = Vector2.Distance(p0, p1) + Vector2.Distance(p1, p2) + Vector2.Distance(p2, p3);
+            var steps = Math.Clamp((int) MathF.Ceiling(approx / 2f), 12, 96);
+
+            for (var k = si == 0 ? 0 : 1; k <= steps; k++)
+            {
+                var t = (float) k / steps;
+                var mt = 1f - t;
+                var pt = mt * mt * mt * p0 +
+                         3f * mt * mt * t * p1 +
+                         3f * mt * t * t * p2 +
+                         t * t * t * p3;
+                if (polyPts.Count > 0)
+                    totalLen += Vector2.Distance(polyPts[^1], pt);
+                polyPts.Add(pt);
+                polyLen.Add(totalLen);
+            }
+        }
+
+        if (polyPts.Count == 0)
+            return result;
+
+        var spacing = MathF.Max(0.5f, curve.Spacing);
+        var spacingJitter = MathF.Max(0f, curve.SpacingJitter);
+        var latOffset = curve.LateralOffset;
+        var latSpread = MathF.Max(0f, curve.LateralSpread);
+        var curveSalt = (curve.Id ?? curve.Name ?? string.Empty).GetHashCode();
+        var seen = new HashSet<(int X, int Y)>();
+
+        string PickProto(int tx, int ty, int idx)
+        {
+            if (variants.Count == 0)
+                return string.Empty;
+            if (variants.Count == 1)
+                return variants[0].Proto;
+            var roll = Hash01(seed, tx, ty, curveSalt + idx * 17) * totalWeight;
+            var acc = 0f;
+            for (var vi = 0; vi < variants.Count; vi++)
+            {
+                acc += variants[vi].Weight;
+                if (roll <= acc)
+                    return variants[vi].Proto;
+            }
+            return variants[^1].Proto;
+        }
+
+        void EmitAtDist(float dist, int ptIdx)
+        {
+            if (result.Count >= maxPerCurve)
+                return;
+
+            var clampedDist = curve.Closed && totalLen > 0.001f
+                ? ((dist % totalLen) + totalLen) % totalLen
+                : Math.Clamp(dist, 0f, totalLen);
+
+            var hi = polyLen.BinarySearch(clampedDist);
+            Vector2 pos;
+            Vector2 tan;
+            if (hi >= 0)
+            {
+                pos = polyPts[hi];
+                var prev = polyPts[Math.Max(0, hi - 1)];
+                var next = polyPts[Math.Min(polyPts.Count - 1, hi + 1)];
+                tan = next - prev;
+            }
+            else
+            {
+                var idx = Math.Clamp(~hi, 1, polyPts.Count - 1);
+                var l0 = polyLen[idx - 1];
+                var l1 = polyLen[idx];
+                var frac = l1 - l0 > 0.0001f ? (clampedDist - l0) / (l1 - l0) : 0f;
+                pos = Vector2.Lerp(polyPts[idx - 1], polyPts[idx], frac);
+                tan = polyPts[idx] - polyPts[idx - 1];
+            }
+
+            if (latOffset != 0f || latSpread > 0f)
+            {
+                var tLen = tan.Length();
+                if (tLen > 0.0001f)
+                {
+                    var nx = -tan.Y / tLen;
+                    var ny = tan.X / tLen;
+                    var jitterLat = latSpread > 0f ? (Hash01(seed, ptIdx, 41, curveSalt) * 2f - 1f) * latSpread : 0f;
+                    pos += new Vector2(nx, ny) * (latOffset + jitterLat);
+                }
+            }
+
+            var tile = new Vector2i((int) MathF.Floor(pos.X), (int) MathF.Floor(pos.Y));
+            if (!seen.Add((tile.X, tile.Y)))
+                return;
+            if (isBlocked != null && isBlocked(tile))
+                return;
+
+            result.Add((tile, PickProto(tile.X, tile.Y, ptIdx)));
+        }
+
+        if (totalLen < 0.5f)
+        {
+            EmitAtDist(0f, 0);
+            return result;
+        }
+
+        if (curve.Closed)
+        {
+            var count = Math.Clamp((int) MathF.Round(totalLen / spacing), 1, maxPerCurve);
+            var effStep = totalLen / count;
+            for (var k = 0; k < count; k++)
+            {
+                var dJit = spacingJitter > 0f ? (Hash01(seed, k, 19, curveSalt) * 2f - 1f) * spacingJitter : 0f;
+                EmitAtDist(k * effStep + dJit, k);
+            }
+        }
+        else
+        {
+            var lastD = 0f;
+            var k = 0;
+            for (var d = 0f; d <= totalLen && result.Count < maxPerCurve; d += spacing)
+            {
+                var dJit = spacingJitter > 0f ? (Hash01(seed, k, 19, curveSalt) * 2f - 1f) * spacingJitter : 0f;
+                EmitAtDist(d + dJit, k++);
+                lastD = d;
+            }
+
+            if (totalLen - lastD >= spacing * 0.45f && result.Count < maxPerCurve)
+                EmitAtDist(totalLen, k);
+        }
+
+        return result;
+    }
+
+    private bool IsTileWaterForCoverage(Vector2i tile)
+    {
+        var cont = ComputeCoastAndContinentalness(tile).Cont;
+        if (cont < 0f)
+            return true;
+        return IsRiverChannelAt(tile, _riverSegments);
+    }
+
+    /// <summary>
+    /// Computes near-minimal hexagonal disk-covering emitter positions so disks of radius <c>zone.Radius</c>
+    /// fully cover the rectangular or elliptical <paramref name="zone"/> with minimal overlap and zero dead gaps.
+    /// </summary>
+    public static List<Vector2i> ComputeCoveragePlacements(
+        MedievalCoverageZoneEntry zone,
+        Func<Vector2i, bool>? isBlocked = null)
+    {
+        var result = new List<Vector2i>();
+        var minX = MathF.Min(zone.MinX, zone.MaxX);
+        var maxX = MathF.Max(zone.MinX, zone.MaxX);
+        var minY = MathF.Min(zone.MinY, zone.MaxY);
+        var maxY = MathF.Max(zone.MinY, zone.MaxY);
+        var w = maxX - minX;
+        var h = maxY - minY;
+        var r = MathF.Max(1f, zone.Radius);
+        if (w < 1f || h < 1f)
+            return result;
+
+        var isEllipse = zone.Shape == MedievalZoneShape.Ellipse;
+        var cx = (minX + maxX) * 0.5f;
+        var cy = (minY + maxY) * 0.5f;
+        var rx = w * 0.5f;
+        var ry = h * 0.5f;
+        var shape = new MedievalWorldGenZone(new Box2(minX, minY, maxX, maxY), isEllipse, zone.Name ?? string.Empty);
+
+        // Single centered emitter covers the whole zone if it already fits inside one circle.
+        var maxExtent = isEllipse ? MathF.Max(rx, ry) : MathF.Sqrt(rx * rx + ry * ry);
+        if (maxExtent <= r * 0.99f)
+        {
+            var single = new Vector2i((int) MathF.Floor(cx), (int) MathF.Floor(cy));
+            if (isBlocked == null || !isBlocked(single))
+                result.Add(single);
+            else if (TryFindNearbyDryTile(single, r * 0.8f, shape, isBlocked, out var dry))
+                result.Add(dry);
+            return result;
+        }
+
+        // Build verification sample grid inside the zone (~28-40 samples across longest side).
+        var sampleStep = Math.Clamp(MathF.Max(w, h) / 28f, 1.5f, MathF.Max(2f, r * 0.35f));
+        var samplePts = new List<Vector2>();
+        for (var sy = minY + sampleStep * 0.5f; sy <= maxY; sy += sampleStep)
+        {
+            for (var sx = minX + sampleStep * 0.5f; sx <= maxX; sx += sampleStep)
+            {
+                var p = new Vector2(sx, sy);
+                if (!shape.Contains(p))
+                    continue;
+                if (isBlocked != null && isBlocked(new Vector2i((int) MathF.Floor(sx), (int) MathF.Floor(sy))))
+                    continue;
+                samplePts.Add(p);
+            }
+        }
+
+        if (samplePts.Count == 0)
+            samplePts.Add(new Vector2(cx, cy));
+
+        // Optimal hexagonal disk-covering lattice:
+        // At overlap = 1.0, neighbor distance sqrt(3)*R covers 100% of the plane with zero dead gaps.
+        var overlap = Math.Clamp(zone.OverlapFactor, 0.45f, 1.6f);
+        var dx = MathF.Max(1.5f, MathF.Sqrt(3f) * r * overlap);
+        var dy = MathF.Max(1.5f, 1.5f * r * overlap);
+        var rSq = r * r;
+
+        var candidates = new List<(Vector2 Pos, bool Inside)>();
+        var halfRows = (int) MathF.Ceiling((ry + r) / dy) + 1;
+        var halfCols = (int) MathF.Ceiling((rx + r) / dx) + 1;
+        // Safety cap for huge zones with tiny radii so editor stays responsive.
+        const int maxCandidates = 2500;
+
+        for (var row = -halfRows; row <= halfRows && candidates.Count < maxCandidates; row++)
+        {
+            var py = cy + row * dy;
+            var xOff = (Math.Abs(row) & 1) == 1 ? dx * 0.5f : 0f;
+            for (var col = -halfCols; col <= halfCols && candidates.Count < maxCandidates; col++)
+            {
+                var px = cx + col * dx + xOff;
+                var p = new Vector2(px, py);
+                var inside = shape.Contains(p);
+                if (!inside)
+                {
+                    // Skip outside candidates that don't actually cover any sample inside the zone.
+                    var nearX = Math.Clamp(px, minX, maxX);
+                    var nearY = Math.Clamp(py, minY, maxY);
+                    if (Vector2.DistanceSquared(p, new Vector2(nearX, nearY)) > rSq)
+                        continue;
+                }
+
+                if (isBlocked != null && isBlocked(new Vector2i((int) MathF.Floor(px), (int) MathF.Floor(py))))
+                    continue;
+
+                var coversAny = false;
+                for (var si = 0; si < samplePts.Count; si++)
+                {
+                    if (Vector2.DistanceSquared(p, samplePts[si]) <= rSq)
+                    {
+                        coversAny = true;
+                        break;
+                    }
+                }
+
+                if (coversAny)
+                    candidates.Add((p, inside));
+            }
+        }
+
+        // Compute coverage counts to greedily prune redundant outside emitters first.
+        var coverCount = new int[samplePts.Count];
+        for (var ci = 0; ci < candidates.Count; ci++)
+        {
+            var cp = candidates[ci].Pos;
+            for (var si = 0; si < samplePts.Count; si++)
+            {
+                if (Vector2.DistanceSquared(cp, samplePts[si]) <= rSq)
+                    coverCount[si]++;
+            }
+        }
+
+        var keep = new bool[candidates.Count];
+        Array.Fill(keep, true);
+        // Prune outside candidates first, then redundant interior ones if spacing is very tight.
+        for (var pass = 0; pass < 2; pass++)
+        {
+            var pruneInside = pass == 1;
+            for (var ci = 0; ci < candidates.Count; ci++)
+            {
+                if (!keep[ci] || candidates[ci].Inside != pruneInside)
+                    continue;
+
+                var canRemove = true;
+                var cp = candidates[ci].Pos;
+                for (var si = 0; si < samplePts.Count; si++)
+                {
+                    if (Vector2.DistanceSquared(cp, samplePts[si]) <= rSq && coverCount[si] <= 1)
+                    {
+                        canRemove = false;
+                        break;
+                    }
+                }
+
+                if (!canRemove)
+                    continue;
+
+                keep[ci] = false;
+                for (var si = 0; si < samplePts.Count; si++)
+                {
+                    if (Vector2.DistanceSquared(cp, samplePts[si]) <= rSq)
+                        coverCount[si]--;
+                }
+            }
+        }
+
+        var placedSet = new HashSet<Vector2i>();
+        for (var ci = 0; ci < candidates.Count; ci++)
+        {
+            if (!keep[ci])
+                continue;
+            var tile = new Vector2i((int) MathF.Floor(candidates[ci].Pos.X), (int) MathF.Floor(candidates[ci].Pos.Y));
+            if (placedSet.Add(tile))
+                result.Add(tile);
+        }
+
+        // Gap-fill pass: guarantee 100% coverage even along tricky ellipse edges or around water holes.
+        const int maxExtra = 128;
+        for (var extra = 0; extra < maxExtra && result.Count < 600; extra++)
+        {
+            var firstUncovered = -1;
+            for (var si = 0; si < samplePts.Count; si++)
+            {
+                if (coverCount[si] == 0)
+                {
+                    firstUncovered = si;
+                    break;
+                }
+            }
+
+            if (firstUncovered == -1)
+                break;
+
+            var up = samplePts[firstUncovered];
+            var tile = new Vector2i((int) MathF.Floor(up.X), (int) MathF.Floor(up.Y));
+            if (isBlocked != null && isBlocked(tile) && !TryFindNearbyDryTile(tile, r * 0.85f, shape, isBlocked, out tile))
+            {
+                coverCount[firstUncovered] = -1;
+                continue;
+            }
+
+            if (placedSet.Add(tile))
+                result.Add(tile);
+
+            var tp = new Vector2(tile.X + 0.5f, tile.Y + 0.5f);
+            var progressed = false;
+            for (var si = 0; si < samplePts.Count; si++)
+            {
+                if (coverCount[si] == 0 && Vector2.DistanceSquared(tp, samplePts[si]) <= rSq)
+                {
+                    coverCount[si] = 1;
+                    progressed = true;
+                }
+            }
+
+            if (!progressed)
+                coverCount[firstUncovered] = -1;
+        }
+
+        return result;
+    }
+
+    private static bool TryFindNearbyDryTile(
+        Vector2i center,
+        float maxRadius,
+        MedievalWorldGenZone zone,
+        Func<Vector2i, bool> isBlocked,
+        out Vector2i found)
+    {
+        var maxR = Math.Max(1, (int) MathF.Ceiling(maxRadius));
+        for (var r = 1; r <= maxR; r += Math.Max(1, maxR / 8))
+        {
+            for (var i = 0; i < 12; i++)
+            {
+                var ang = (MathF.Tau * i) / 12f;
+                var tx = center.X + (int) MathF.Round(MathF.Cos(ang) * r);
+                var ty = center.Y + (int) MathF.Round(MathF.Sin(ang) * r);
+                var cand = new Vector2i(tx, ty);
+                if (!zone.Contains(new Vector2(tx + 0.5f, ty + 0.5f)))
+                    continue;
+                if (!isBlocked(cand))
+                {
+                    found = cand;
+                    return true;
+                }
+            }
+        }
+
+        found = center;
+        return false;
+    }
+
+    private static bool TryCreateZone(MedievalWorldZoneEntry entry, out MedievalWorldGenZone zone)
+    {
+        var minX = MathF.Min(entry.MinX, entry.MaxX);
+        var maxX = MathF.Max(entry.MinX, entry.MaxX);
+        var minY = MathF.Min(entry.MinY, entry.MaxY);
+        var maxY = MathF.Max(entry.MinY, entry.MaxY);
+        if (maxX - minX < 1f || maxY - minY < 1f)
+        {
+            zone = default;
+            return false;
+        }
+
+        zone = new MedievalWorldGenZone(
+            new Box2(minX, minY, maxX, maxY),
+            entry.Shape == MedievalZoneShape.Ellipse,
+            entry.Name ?? string.Empty);
+        return true;
+    }
+
+    private void RebuildMergedZones()
+    {
+        _staticChunkZones.Clear();
+        _staticChunkZones.AddRange(_configStaticZones);
+        _staticChunkZones.AddRange(_runtimeStaticZones);
+
+        _riverExclusionZoneShapes.Clear();
+        _riverExclusionZoneShapes.AddRange(_configRiverExclusions);
+        _riverExclusionZoneShapes.AddRange(_runtimeRiverExclusions);
+
+        _riverExclusionZones.Clear();
+        for (var i = 0; i < _riverExclusionZoneShapes.Count; i++)
+            _riverExclusionZones.Add(_riverExclusionZoneShapes[i].Bounds);
+    }
+
+    public bool IsInsideStaticOrExclusionZone(Vector2 worldPos)
+    {
+        return IsInsideAnyZone(worldPos, _staticChunkZones) || IsInsideAnyZone(worldPos, _riverExclusionZoneShapes);
+    }
+
+    public bool IsRiverChannelAtWorldPos(Vector2 worldPos)
+    {
+        var tile = new Vector2i((int) MathF.Floor(worldPos.X), (int) MathF.Floor(worldPos.Y));
+        return IsRiverChannelAt(tile, _riverSegments);
     }
 
     private static FastNoiseLite CreateFbm(int seed, float frequency, int octaves)
@@ -232,12 +1030,39 @@ public sealed class MedievalWorldGenerator
     public void RebuildRoadNetwork(IReadOnlyList<Vector2> hubNodes)
     {
         _roadSegments.Clear();
+        _roadEdges.Clear();
         _bridges.Clear();
 
         var obstacles = BuildObstacleList(1f);
 
-        // 1) Collect hub nodes and build base MST road edges.
-        var nodes = new List<Vector2>(hubNodes);
+        // 1) Collect hub nodes (runtime static hubs + YAML static zones with RegisterHub + explicit RoadTargetPoints).
+        var nodes = new List<(Vector2 Pos, string Key)>();
+        var keyToIndex = new Dictionary<string, int>(StringComparer.Ordinal);
+
+        for (var i = 0; i < hubNodes.Count; i++)
+            AddDistinctKeyedNode(nodes, keyToIndex, hubNodes[i], string.Empty, 4f);
+
+        for (var i = 0; i < Config.StaticZones.Count; i++)
+        {
+            var sz = Config.StaticZones[i];
+            if (!sz.RegisterHub)
+                continue;
+            var center = new Vector2((sz.MinX + sz.MaxX) * 0.5f, (sz.MinY + sz.MaxY) * 0.5f);
+            var key = !string.IsNullOrWhiteSpace(sz.Id)
+                ? sz.Id.Trim()
+                : (!string.IsNullOrWhiteSpace(sz.Name) ? $"zone:{sz.Name.Trim()}" : $"zone:{i}");
+            AddDistinctKeyedNode(nodes, keyToIndex, center, key, 2f);
+        }
+
+        for (var i = 0; i < Config.RoadTargetPoints.Count; i++)
+        {
+            var rt = Config.RoadTargetPoints[i];
+            var key = !string.IsNullOrWhiteSpace(rt.Id)
+                ? rt.Id.Trim()
+                : (!string.IsNullOrWhiteSpace(rt.Name) ? $"rt:{rt.Name.Trim()}" : $"rt:{i}");
+            AddDistinctKeyedNode(nodes, keyToIndex, new Vector2(rt.X, rt.Y), key, 1f);
+        }
+
         if (nodes.Count == 0 && Config.GenerateDefaultRoadLoop)
         {
             const int loopPoints = 8;
@@ -247,100 +1072,280 @@ public sealed class MedievalWorldGenerator
                 var dir = new Vector2(MathF.Cos(angle), MathF.Sin(angle));
                 var shoreR = ComputeShorelineRadius(dir);
                 var jitter = 0.45f + 0.25f * Hash01(Seed, i, 77, 1);
-                nodes.Add(WorldOrigin + dir * MathF.Max(20f, shoreR * jitter));
+                nodes.Add((WorldOrigin + dir * MathF.Max(20f, shoreR * jitter), string.Empty));
             }
 
-            nodes.Add(WorldOrigin);
+            nodes.Add((WorldOrigin, string.Empty));
         }
         else if (nodes.Count == 1 && Config.GenerateDefaultRoadLoop)
         {
-            var hub = nodes[0];
+            var hub = nodes[0].Pos;
             var ringRadius = MathF.Max(48f, _maxLandRadius * 0.38f);
             for (var i = 0; i < 4; i++)
             {
                 var angle = (MathF.Tau * i) / 4f + 0.4f;
-                nodes.Add(hub + new Vector2(MathF.Cos(angle), MathF.Sin(angle)) * ringRadius);
+                nodes.Add((hub + new Vector2(MathF.Cos(angle), MathF.Sin(angle)) * ringRadius, string.Empty));
             }
         }
 
-        var edges = new List<(Vector2 A, Vector2 B)>();
+        var edges = new List<MedievalRoadEdgeInfo>();
         if (Config.EnableRoads && nodes.Count >= 2)
         {
-            var connected = new HashSet<int> { 0 };
-            while (connected.Count < nodes.Count)
+            var blocked = new HashSet<(string, string)>();
+            for (var i = 0; i < Config.BlockedRoadLinks.Count; i++)
             {
-                var bestDistSq = float.MaxValue;
-                var bestFrom = -1;
-                var bestTo = -1;
+                var bl = Config.BlockedRoadLinks[i];
+                if (!string.IsNullOrWhiteSpace(bl.From) && !string.IsNullOrWhiteSpace(bl.To))
+                    blocked.Add(MakeEdgePair(bl.From.Trim(), bl.To.Trim()));
+            }
 
-                foreach (var fromIdx in connected)
+            var addedPairs = new HashSet<(int, int)>();
+            var parent = new int[nodes.Count];
+            for (var i = 0; i < parent.Length; i++) parent[i] = i;
+
+            int FindRoot(int x)
+            {
+                while (parent[x] != x)
                 {
-                    for (var toIdx = 0; toIdx < nodes.Count; toIdx++)
-                    {
-                        if (connected.Contains(toIdx))
-                            continue;
-
-                        var dSq = Vector2.DistanceSquared(nodes[fromIdx], nodes[toIdx]);
-                        if (dSq < bestDistSq)
-                        {
-                            bestDistSq = dSq;
-                            bestFrom = fromIdx;
-                            bestTo = toIdx;
-                        }
-                    }
+                    parent[x] = parent[parent[x]];
+                    x = parent[x];
                 }
+                return x;
+            }
 
-                if (bestTo == -1)
-                    break;
+            void Union(int x, int y)
+            {
+                var rx = FindRoot(x);
+                var ry = FindRoot(y);
+                if (rx != ry)
+                    parent[rx] = ry;
+            }
 
-                connected.Add(bestTo);
-                edges.Add((nodes[bestFrom], nodes[bestTo]));
+            // 1a) Apply explicit manual road links first so MST reuses them instead of doubling edges.
+            for (var i = 0; i < Config.RoadLinks.Count; i++)
+            {
+                var link = Config.RoadLinks[i];
+                if (string.IsNullOrWhiteSpace(link.From) || string.IsNullOrWhiteSpace(link.To))
+                    continue;
+                if (!keyToIndex.TryGetValue(link.From.Trim(), out var ia) ||
+                    !keyToIndex.TryGetValue(link.To.Trim(), out var ib) ||
+                    ia == ib)
+                    continue;
+
+                var idxPair = ia < ib ? (ia, ib) : (ib, ia);
+                if (!addedPairs.Add(idxPair))
+                    continue;
+
+                edges.Add(new MedievalRoadEdgeInfo(nodes[ia].Key, nodes[ib].Key, nodes[ia].Pos, nodes[ib].Pos, IsManual: true));
+                Union(ia, ib);
+            }
+
+            // 1b) Kruskal MST for remaining unconnected components, strictly skipping broken/blocked edges.
+            var candidates = new List<(int A, int B, float DistSq)>();
+            for (var i = 0; i < nodes.Count; i++)
+            {
+                for (var j = i + 1; j < nodes.Count; j++)
+                {
+                    if (addedPairs.Contains((i, j)))
+                        continue;
+
+                    var ka = nodes[i].Key;
+                    var kb = nodes[j].Key;
+                    if (!string.IsNullOrEmpty(ka) && !string.IsNullOrEmpty(kb) && blocked.Contains(MakeEdgePair(ka, kb)))
+                        continue;
+
+                    candidates.Add((i, j, Vector2.DistanceSquared(nodes[i].Pos, nodes[j].Pos)));
+                }
+            }
+
+            candidates.Sort(static (x, y) => x.DistSq.CompareTo(y.DistSq));
+            for (var ci = 0; ci < candidates.Count; ci++)
+            {
+                var (ia, ib, _) = candidates[ci];
+                if (FindRoot(ia) == FindRoot(ib))
+                    continue;
+
+                Union(ia, ib);
+                addedPairs.Add((ia, ib));
+                edges.Add(new MedievalRoadEdgeInfo(nodes[ia].Key, nodes[ib].Key, nodes[ia].Pos, nodes[ib].Pos, IsManual: false));
             }
         }
 
-        // 2) For every road edge crossing a river, place a clean straight cardinal bridge (or snap to a nearby one).
+        _roadEdges.AddRange(edges);
+
+        // 2) For every road edge crossing a river (including multiple crossings on winding rivers),
+        //    place a clean straight cardinal bridge (or snap to an existing nearby bridge).
         var minSpacingTiles = BridgeMinSpacingChunks * BridgeSpacingTilesPerChunk;
         var pad = MathF.Max(Config.RoadWidth, Config.BridgeWidth) + 2f;
 
         for (var edgeIdx = 0; edgeIdx < edges.Count; edgeIdx++)
         {
-            var (a, b) = edges[edgeIdx];
-            if (Config.EnableBridges && _riverSegments.Count > 0 && TryFindFirstLineRiverIntersection(a, b, out var hit, out var riverDir))
+            var a = edges[edgeIdx].A;
+            var b = edges[edgeIdx].B;
+            var edgeKind = Hash01(Seed, edgeIdx, 41, 881) < Config.StoneBridgeChance
+                ? MedievalBridgeKind.Stone
+                : MedievalBridgeKind.Wood;
+
+            if (Config.EnableBridges && _riverSegments.Count > 0)
             {
-                MedievalBridgePlacement? bridge = null;
-                if (TryFindNearestBridge(hit, minSpacingTiles, out var nearby))
+                var hits = FindAllLineRiverIntersections(a, b, 14f);
+                if (hits.Count > 0)
                 {
-                    bridge = nearby;
-                }
-                else if (TryBuildCleanBridge(hit, riverDir, edgeIdx * 17, obstacles, minSpacingTiles, out var built))
-                {
-                    _bridges.Add(built);
-                    bridge = built;
-                }
+                    var cur = a;
+                    for (var hi = 0; hi < hits.Count; hi++)
+                    {
+                        var (hit, riverDir) = hits[hi];
+                        MedievalBridgePlacement? bridge = null;
+                        if (TryFindNearestBridge(hit, MathF.Min(minSpacingTiles, 28f), out var nearby))
+                        {
+                            bridge = nearby;
+                        }
+                        else if (TryBuildCleanBridge(hit, riverDir, edgeIdx * 17 + hi * 31, obstacles, MathF.Min(minSpacingTiles, 20f), out var built))
+                        {
+                            _bridges.Add(built);
+                            bridge = built;
+                        }
 
-                if (bridge is { } br)
-                {
-                    // Attach road cleanly to the nearer dry-bank entrance on each side.
-                    var dA1 = Vector2.DistanceSquared(a, br.EntryA);
-                    var dA2 = Vector2.DistanceSquared(a, br.EntryB);
-                    var entryForA = dA1 <= dA2 ? br.EntryA : br.EntryB;
-                    var entryForB = dA1 <= dA2 ? br.EntryB : br.EntryA;
+                        if (bridge is { } br)
+                        {
+                            var dCur1 = Vector2.DistanceSquared(cur, br.EntryA);
+                            var dCur2 = Vector2.DistanceSquared(cur, br.EntryB);
+                            var entryForCur = dCur1 <= dCur2 ? br.EntryA : br.EntryB;
+                            var exitTowardB = dCur1 <= dCur2 ? br.EntryB : br.EntryA;
 
-                    AddRoadPolyline(a, entryForA, pad, br.Kind);
-                    AddRoadPolyline(entryForB, b, pad, br.Kind);
+                            AddRoadPolyline(cur, entryForCur, pad, br.Kind);
+                            cur = exitTowardB;
+                            edgeKind = br.Kind;
+                        }
+                    }
+
+                    AddRoadPolyline(cur, b, pad, edgeKind);
                     continue;
                 }
             }
 
-            var kind = Hash01(Seed, edgeIdx, 41, 881) < Config.StoneBridgeChance
-                ? MedievalBridgeKind.Stone
-                : MedievalBridgeKind.Wood;
-            AddRoadPolyline(a, b, pad, kind);
+            AddRoadPolyline(a, b, pad, edgeKind);
         }
 
-        // 3) Place clean straight bridges along every procedural river at [min=4 .. max=12] chunks (avg=8).
+        // 2b) Place explicit mapper-authored bridge markers (YAML Config.BridgePoints + runtime markers).
         if (Config.EnableBridges)
+        {
+            for (var i = 0; i < Config.BridgePoints.Count; i++)
+            {
+                var bp = Config.BridgePoints[i];
+                TryBuildBridgeAtMarker(new Vector2(bp.X, bp.Y), bp.Kind, 2000 + i * 29);
+            }
+
+            for (var i = 0; i < _runtimeBridgeMarkers.Count; i++)
+            {
+                var bm = _runtimeBridgeMarkers[i];
+                TryBuildBridgeAtMarker(bm.Position, bm.Kind, 4000 + i * 37);
+            }
+        }
+
+        // 3) Optional legacy periodic bridges along procedural rivers (disabled when BridgesOnlyOnRoadsOrMarkers = true).
+        if (Config.EnableBridges && !Config.BridgesOnlyOnRoadsOrMarkers)
             PopulateSpacedRiverBridges(obstacles, minSpacingTiles);
+    }
+
+    private static (string, string) MakeEdgePair(string a, string b)
+    {
+        return string.CompareOrdinal(a, b) <= 0 ? (a, b) : (b, a);
+    }
+
+    private static void AddDistinctKeyedNode(
+        List<(Vector2 Pos, string Key)> target,
+        Dictionary<string, int> keyToIndex,
+        Vector2 pt,
+        string key,
+        float minDist)
+    {
+        if (!string.IsNullOrEmpty(key) && keyToIndex.ContainsKey(key))
+            return;
+
+        var minSq = minDist * minDist;
+        for (var i = 0; i < target.Count; i++)
+        {
+            if (Vector2.DistanceSquared(target[i].Pos, pt) < minSq)
+            {
+                // Preserve an explicit key if a runtime unnamed hub already sits at the same coordinate.
+                if (!string.IsNullOrEmpty(key) && string.IsNullOrEmpty(target[i].Key))
+                {
+                    target[i] = (target[i].Pos, key);
+                    keyToIndex[key] = i;
+                }
+                return;
+            }
+        }
+
+        var idx = target.Count;
+        target.Add((pt, key));
+        if (!string.IsNullOrEmpty(key))
+            keyToIndex[key] = idx;
+    }
+
+    private void TryBuildBridgeAtMarker(Vector2 pos, MedievalBridgeMarkerKind markerKind, int salt)
+    {
+        if (TryFindNearestBridge(pos, 6f, out _))
+            return;
+
+        // Find closest river segment tangent (within 64 tiles); otherwise infer perpendicular axis from wet neighbors.
+        var tangent = Vector2.UnitX;
+        var bestDistSq = 64f * 64f;
+        var foundRiver = false;
+        var center = pos;
+
+        for (var i = 0; i < _riverSegments.Count; i++)
+        {
+            var seg = _riverSegments[i];
+            var ab = seg.End - seg.Start;
+            var lenSq = ab.LengthSquared();
+            var t = lenSq <= 0.0001f ? 0f : Math.Clamp(Vector2.Dot(pos - seg.Start, ab) / lenSq, 0f, 1f);
+            var proj = seg.Start + ab * t;
+            var dSq = Vector2.DistanceSquared(pos, proj);
+            if (dSq < bestDistSq)
+            {
+                bestDistSq = dSq;
+                tangent = lenSq > 0.0001f ? Vector2.Normalize(ab) : Vector2.UnitX;
+                if (dSq <= 18f * 18f)
+                    center = proj;
+                foundRiver = true;
+            }
+        }
+
+        if (!foundRiver)
+        {
+            var cx = (int) MathF.Floor(pos.X);
+            var cy = (int) MathF.Floor(pos.Y);
+            var wetX = 0;
+            var wetY = 0;
+            for (var d = -12; d <= 12; d++)
+            {
+                if (IsTileWetForBridge(new Vector2i(cx + d, cy))) wetX++;
+                if (IsTileWetForBridge(new Vector2i(cx, cy + d))) wetY++;
+            }
+
+            tangent = wetX <= wetY ? Vector2.UnitY : Vector2.UnitX;
+        }
+
+        MedievalBridgeKind? forcedKind = markerKind switch
+        {
+            MedievalBridgeMarkerKind.Wood => MedievalBridgeKind.Wood,
+            MedievalBridgeMarkerKind.Stone => MedievalBridgeKind.Stone,
+            _ => null
+        };
+
+        var emptyObstacles = new List<MedievalWorldGenZone>(0);
+        if (TryBuildCleanBridge(center, tangent, salt, emptyObstacles, minSpacingTiles: 6f, out var built, ignoreMinSpacing: true, forcedKind: forcedKind))
+            _bridges.Add(built);
+    }
+
+    private bool IsTileWetForBridge(Vector2i tile)
+    {
+        var cont = ComputeCoastAndContinentalness(tile).Cont;
+        if (cont < 0.04f)
+            return false;
+        return IsRiverChannelAt(tile, _riverSegments);
     }
 
     private void AddRoadPolyline(Vector2 a, Vector2 b, float pad, MedievalBridgeKind bridgeKind)
@@ -369,7 +1374,7 @@ public sealed class MedievalWorldGenerator
         }
     }
 
-    private void PopulateSpacedRiverBridges(List<Box2> obstacles, float minSpacingTiles)
+    private void PopulateSpacedRiverBridges(List<MedievalWorldGenZone> obstacles, float minSpacingTiles)
     {
         ReadOnlySpan<float> slideOffsets = [0f, 10f, -10f, 20f, -20f, 30f, -30f];
 
@@ -487,9 +1492,11 @@ public sealed class MedievalWorldGenerator
         Vector2 center,
         Vector2 riverTangent,
         int salt,
-        List<Box2> obstacles,
+        List<MedievalWorldGenZone> obstacles,
         float minSpacingTiles,
-        out MedievalBridgePlacement bridge)
+        out MedievalBridgePlacement bridge,
+        bool ignoreMinSpacing = false,
+        MedievalBridgeKind? forcedKind = null)
     {
         bridge = default;
 
@@ -500,7 +1507,7 @@ public sealed class MedievalWorldGenerator
         if (ComputeCoastAndContinentalness(new Vector2i(cx, cy)).Cont < 0.08f)
             return false;
 
-        if (TryFindNearestBridge(center, minSpacingTiles, out _))
+        if (!ignoreMinSpacing && TryFindNearestBridge(center, minSpacingTiles, out _))
             return false;
 
         // Perpendicular normal snapped to exact cardinal axis (East-West or North-South) for zero stair-steps!
@@ -609,13 +1616,13 @@ public sealed class MedievalWorldGenerator
             : new Box2(minX - curvePad, minY, maxX + 1 + curvePad, maxY + 1);
         for (var i = 0; i < obstacles.Count; i++)
         {
-            if (deckBounds.Intersects(obstacles[i]))
+            if (obstacles[i].Intersects(deckBounds))
                 return false;
         }
 
-        var kind = Hash01(Seed, cx, cy, 881 + salt) < Config.StoneBridgeChance
+        var kind = forcedKind ?? (Hash01(Seed, cx, cy, 881 + salt) < Config.StoneBridgeChance
             ? MedievalBridgeKind.Stone
-            : MedievalBridgeKind.Wood;
+            : MedievalBridgeKind.Wood);
 
         var queryBounds = isHorizontal
             ? new Box2(minX - 2, minY - 2 - curvePad, maxX + 3, maxY + 3 + curvePad)
@@ -645,7 +1652,7 @@ public sealed class MedievalWorldGenerator
             }
 
             var isRiver = IsRiverChannelAt(tile, _riverSegments);
-            if (isRiver || IsRawLakeAt(tile, cont, isRiverChannel: false, _riverExclusionZones))
+            if (isRiver)
                 return true;
         }
 
@@ -654,20 +1661,49 @@ public sealed class MedievalWorldGenerator
 
     public void SetStaticChunkBounds(IReadOnlyList<Box2> bounds)
     {
-        _staticChunkBounds.Clear();
+        _runtimeStaticZones.Clear();
         for (var i = 0; i < bounds.Count; i++)
-            _staticChunkBounds.Add(bounds[i]);
+            _runtimeStaticZones.Add(new MedievalWorldGenZone(bounds[i]));
 
+        RebuildMergedZones();
+        RebuildRiverNetwork(_cachedAnchors);
+    }
+
+    public void SetStaticChunkZones(IReadOnlyList<MedievalWorldGenZone> zones)
+    {
+        _runtimeStaticZones.Clear();
+        for (var i = 0; i < zones.Count; i++)
+            _runtimeStaticZones.Add(zones[i]);
+
+        RebuildMergedZones();
         RebuildRiverNetwork(_cachedAnchors);
     }
 
     public void SetRiverExclusionZones(IReadOnlyList<Box2> zones)
     {
-        _riverExclusionZones.Clear();
+        _runtimeRiverExclusions.Clear();
         for (var i = 0; i < zones.Count; i++)
-            _riverExclusionZones.Add(zones[i]);
+            _runtimeRiverExclusions.Add(new MedievalWorldGenZone(zones[i]));
 
+        RebuildMergedZones();
         RebuildRiverNetwork(_cachedAnchors);
+    }
+
+    public void SetRiverExclusionZoneShapes(IReadOnlyList<MedievalWorldGenZone> zones)
+    {
+        _runtimeRiverExclusions.Clear();
+        for (var i = 0; i < zones.Count; i++)
+            _runtimeRiverExclusions.Add(zones[i]);
+
+        RebuildMergedZones();
+        RebuildRiverNetwork(_cachedAnchors);
+    }
+
+    public void SetBridgeMarkers(IReadOnlyList<MedievalBridgePointData> markers)
+    {
+        _runtimeBridgeMarkers.Clear();
+        for (var i = 0; i < markers.Count; i++)
+            _runtimeBridgeMarkers.Add(markers[i]);
     }
 
     public void RebuildRiverNetwork(IReadOnlyList<MedievalRiverNodeData> anchors)
@@ -736,6 +1772,9 @@ public sealed class MedievalWorldGenerator
         }
 
         MergeRiverSegments();
+        RebuildCoveragePlacements();
+        RebuildAmbientPlacements();
+        RebuildSpawnCurvePlacements();
     }
 
     private void MergeRiverSegments()
@@ -745,22 +1784,15 @@ public sealed class MedievalWorldGenerator
         _riverSegments.AddRange(_authoredRiverSegments);
     }
 
-    private List<Box2> BuildObstacleList(float padding)
+    private List<MedievalWorldGenZone> BuildObstacleList(float padding)
     {
-        var result = new List<Box2>(_staticChunkBounds.Count + _riverExclusionZones.Count);
-        var padVec = new Vector2(padding, padding);
+        var result = new List<MedievalWorldGenZone>(_staticChunkZones.Count + _riverExclusionZoneShapes.Count);
 
-        for (var i = 0; i < _staticChunkBounds.Count; i++)
-        {
-            var b = _staticChunkBounds[i];
-            result.Add(new Box2(b.BottomLeft - padVec, b.TopRight + padVec));
-        }
+        for (var i = 0; i < _staticChunkZones.Count; i++)
+            result.Add(_staticChunkZones[i].Expanded(padding));
 
-        for (var i = 0; i < _riverExclusionZones.Count; i++)
-        {
-            var b = _riverExclusionZones[i];
-            result.Add(new Box2(b.BottomLeft - padVec, b.TopRight + padVec));
-        }
+        for (var i = 0; i < _riverExclusionZoneShapes.Count; i++)
+            result.Add(_riverExclusionZoneShapes[i].Expanded(padding));
 
         return result;
     }
@@ -817,7 +1849,7 @@ public sealed class MedievalWorldGenerator
         for (var ri = 0; ri < targetCount; ri++)
         {
             List<Vector2>? chosenPath = null;
-            List<Box2> chosenObstacles = primaryObstacles;
+            List<MedievalWorldGenZone> chosenObstacles = primaryObstacles;
             var chosenStartAngle = 0f;
             var chosenGoalAngle = 0f;
 
@@ -848,13 +1880,13 @@ public sealed class MedievalWorldGenerator
                     if (Vector2.Distance(startPos, goalPos) < minChord)
                         continue;
 
-                    if (IsInsideAnyBox(startPos, obstacles) || IsInsideAnyBox(goalPos, obstacles))
+                    if (IsInsideAnyZone(startPos, obstacles) || IsInsideAnyZone(goalPos, obstacles))
                         continue;
 
                     var path = FindCoarseRiverPath(
                         startPos, goalPos, gridOrigin, cellSize, gridDim,
                         blocked, nearRiverPenalty, obstacles,
-                        salt: salt + 11, allowEndpointsInsideBlocked: false);
+                        salt: salt + 11, allowEndpointsInsideBlocked: false, forbidOcean: true);
 
                     if (path == null || path.Count < 3)
                         continue;
@@ -873,10 +1905,10 @@ public sealed class MedievalWorldGenerator
             usedAngles.Add(chosenStartAngle);
             usedAngles.Add(chosenGoalAngle);
 
-            var smoothed = SmoothRiverPath(chosenPath, chosenObstacles, iterations: 2);
+            var smoothed = SmoothRiverPath(chosenPath, chosenObstacles, iterations: 2, keepOnLand: true);
             var segs = new List<MedievalRiverSegment>();
             var wobbleAmp = Math.Clamp(_maxLandRadius * 0.11f, 12f, 48f) * RiverMeanderStrength;
-            EmitRiverPolyline(smoothed, RiverMinWidth, RiverMaxWidth, useNoiseWidth: true, wobbleAmp: wobbleAmp, salt: ri * 97 + 13, chosenObstacles, segs);
+            EmitRiverPolyline(smoothed, RiverMinWidth, RiverMaxWidth, useNoiseWidth: true, wobbleAmp: wobbleAmp, salt: ri * 97 + 13, chosenObstacles, segs, keepOnLand: true);
             if (segs.Count == 0)
                 continue;
 
@@ -884,6 +1916,7 @@ public sealed class MedievalWorldGenerator
             _procRiverSegments.AddRange(segs);
 
             // Softly repel subsequent rivers so multiple ocean-to-ocean rivers spread across the continent.
+            // Cap per-cell penalty so high river counts never choke interior routing or push rivers toward the coast.
             for (var pi = 0; pi < chosenPath.Count; pi++)
             {
                 var p = chosenPath[pi];
@@ -901,7 +1934,10 @@ public sealed class MedievalWorldGenerator
                             continue;
                         var d = MathF.Sqrt(dx * dx + dy * dy);
                         if (d <= 3.2f)
-                            nearRiverPenalty[ny * gridDim + nx] += (3.5f - d) * 1.4f;
+                        {
+                            var idx = ny * gridDim + nx;
+                            nearRiverPenalty[idx] = MathF.Min(14f, nearRiverPenalty[idx] + (3.5f - d) * 1.1f);
+                        }
                     }
                 }
             }
@@ -915,7 +1951,7 @@ public sealed class MedievalWorldGenerator
         float endWidth,
         float warpAmp,
         int salt,
-        List<Box2> baseObstacles,
+        List<MedievalWorldGenZone> baseObstacles,
         List<MedievalRiverSegment> target,
         bool allowEndpointsInsideObstacle)
     {
@@ -936,12 +1972,12 @@ public sealed class MedievalWorldGenerator
             var path = FindCoarseRiverPath(
                 a, b, gridOrigin, cellSize, gridDim,
                 blocked, emptyPenalty, padded,
-                salt, allowEndpointsInsideObstacle);
+                salt, allowEndpointsInsideObstacle, forbidOcean: false);
 
             if (path != null && path.Count >= 2)
             {
-                var smoothed = SmoothRiverPath(path, allowEndpointsInsideObstacle ? baseObstacles : padded, iterations: 2);
-                EmitRiverPolyline(smoothed, startWidth, endWidth, useNoiseWidth: false, wobbleAmp: MathF.Min(warpAmp, cellSize * 0.3f), salt, allowEndpointsInsideObstacle ? baseObstacles : padded, target);
+                var smoothed = SmoothRiverPath(path, allowEndpointsInsideObstacle ? baseObstacles : padded, iterations: 2, keepOnLand: false);
+                EmitRiverPolyline(smoothed, startWidth, endWidth, useNoiseWidth: false, wobbleAmp: MathF.Min(warpAmp, cellSize * 0.3f), salt, allowEndpointsInsideObstacle ? baseObstacles : padded, target, keepOnLand: false);
                 return;
             }
         }
@@ -949,7 +1985,7 @@ public sealed class MedievalWorldGenerator
         AddRiverSpline(a, b, startWidth, endWidth, warpAmp, salt, target);
     }
 
-    private bool[] BuildBlockedGrid(Vector2 gridOrigin, float cellSize, int gridDim, List<Box2> obstacles)
+    private bool[] BuildBlockedGrid(Vector2 gridOrigin, float cellSize, int gridDim, List<MedievalWorldGenZone> obstacles)
     {
         var blocked = new bool[gridDim * gridDim];
         if (obstacles.Count == 0)
@@ -966,7 +2002,7 @@ public sealed class MedievalWorldGenerator
                 var cellBox = new Box2(minX, minY, minX + cellSize, maxY);
                 for (var oi = 0; oi < obstacles.Count; oi++)
                 {
-                    if (cellBox.Intersects(obstacles[oi]))
+                    if (obstacles[oi].Intersects(cellBox))
                     {
                         blocked[row + gx] = true;
                         break;
@@ -986,9 +2022,10 @@ public sealed class MedievalWorldGenerator
         int gridDim,
         bool[] blocked,
         float[] nearRiverPenalty,
-        List<Box2> obstacles,
+        List<MedievalWorldGenZone> obstacles,
         int salt,
-        bool allowEndpointsInsideBlocked)
+        bool allowEndpointsInsideBlocked,
+        bool forbidOcean)
     {
         var sx = Math.Clamp((int) MathF.Floor((startPos.X - gridOrigin.X) / cellSize), 0, gridDim - 1);
         var sy = Math.Clamp((int) MathF.Floor((startPos.Y - gridOrigin.Y) / cellSize), 0, gridDim - 1);
@@ -1067,6 +2104,12 @@ public sealed class MedievalWorldGenerator
 
                 var meander01 = _riverMeanderNoise.GetNoise(relX + saltOffX, relY - saltOffY) * 0.5f + 0.5f;
                 var elevPenalty = Math.Clamp(_elevationNoise.GetNoise(relX, relY), 0f, 1f);
+                if (ImageMaps?.HasHeightmap == true && Config.HeightmapBlend > 0f)
+                {
+                    var imgElev = Math.Clamp((ImageMaps.SampleHeightmap01(new Vector2(relX, relY), _maxLandRadius) * 2f - 1f) * 1.15f, 0f, 1f);
+                    elevPenalty = elevPenalty + (imgElev - elevPenalty) * Math.Clamp(Config.HeightmapBlend, 0f, 1f);
+                }
+
                 // Emphasize curving low-cost valleys so rivers bend naturally instead of bee-lining straight.
                 var valleyCost = meander01 * meander01 * (1.5f + 8.0f * RiverMeanderStrength);
                 var cost = stepCosts[di] * (1.0f + valleyCost + 4.5f * elevPenalty);
@@ -1074,11 +2117,30 @@ public sealed class MedievalWorldGenerator
                 if (hasPenalty)
                     cost += nearRiverPenalty[nIdx];
 
-                // Keep middle of ocean-to-ocean rivers sweeping inland rather than hugging the outer rim.
+                // Keep middle of ocean-to-ocean rivers strictly on actual land (not just inside IslandRadius circle).
+                // Hard-block open ocean cells for procedural rivers so high nearRiverPenalty at large river counts
+                // can never push a river out into the sea around bays or custom continentMask coastlines.
+                var mouthCells = Math.Max(1, (int) MathF.Ceiling((MaxOuterWaterBand + 6f) / MathF.Max(1f, cellSize)));
                 var distToStart = Math.Max(Math.Abs(nx - sx), Math.Abs(ny - sy));
                 var distToGoal = Math.Max(Math.Abs(nx - gx), Math.Abs(ny - gy));
-                if (distToStart > 3 && distToGoal > 3 && distOriginSq > (_maxLandRadius - 6f) * (_maxLandRadius - 6f))
-                    cost += 7.5f;
+                if (distToStart > mouthCells && distToGoal > mouthCells)
+                {
+                    var (coastDist, cont) = ComputeCoastAndContinentalness(new Vector2i((int) MathF.Floor(wx), (int) MathF.Floor(wy)));
+                    if (cont < 0f)
+                    {
+                        if (forbidOcean)
+                            continue;
+                        cost += 60f;
+                    }
+                    else if (coastDist < cellSize * 2.0f)
+                    {
+                        cost += 12f;
+                    }
+                    else if (distOriginSq > (_maxLandRadius - 6f) * (_maxLandRadius - 6f))
+                    {
+                        cost += 7.5f;
+                    }
+                }
 
                 var tentativeG = curG + cost;
                 if (tentativeG >= gScore[nIdx])
@@ -1116,7 +2178,7 @@ public sealed class MedievalWorldGenerator
         }
     }
 
-    private static List<Vector2> SmoothRiverPath(List<Vector2> raw, List<Box2> obstacles, int iterations)
+    private List<Vector2> SmoothRiverPath(List<Vector2> raw, List<MedievalWorldGenZone> obstacles, int iterations, bool keepOnLand)
     {
         var current = raw;
         for (var iter = 0; iter < iterations; iter++)
@@ -1131,10 +2193,15 @@ public sealed class MedievalWorldGenerator
                 var p1 = current[i + 1];
                 var q = Vector2.Lerp(p0, p1, 0.25f);
                 var r = Vector2.Lerp(p0, p1, 0.75f);
+                var interior = keepOnLand && i > 0 && i < current.Count - 2;
 
-                next.Add(IsInsideAnyBox(q, obstacles) ? p0 : q);
+                var qBad = IsInsideAnyZone(q, obstacles) || (interior && IsOceanAt(q));
+                next.Add(qBad ? p0 : q);
                 if (i < current.Count - 2)
-                    next.Add(IsInsideAnyBox(r, obstacles) ? p1 : r);
+                {
+                    var rBad = IsInsideAnyZone(r, obstacles) || (interior && IsOceanAt(r));
+                    next.Add(rBad ? p1 : r);
+                }
             }
 
             next.Add(current[^1]);
@@ -1144,6 +2211,12 @@ public sealed class MedievalWorldGenerator
         return current;
     }
 
+    private bool IsOceanAt(Vector2 worldPos)
+    {
+        var tile = new Vector2i((int) MathF.Floor(worldPos.X), (int) MathF.Floor(worldPos.Y));
+        return ComputeCoastAndContinentalness(tile).Cont < 0f;
+    }
+
     private void EmitRiverPolyline(
         List<Vector2> path,
         float startWidth,
@@ -1151,8 +2224,9 @@ public sealed class MedievalWorldGenerator
         bool useNoiseWidth,
         float wobbleAmp,
         int salt,
-        List<Box2> obstacles,
-        List<MedievalRiverSegment> target)
+        List<MedievalWorldGenZone> obstacles,
+        List<MedievalRiverSegment> target,
+        bool keepOnLand)
     {
         if (path.Count < 2)
             return;
@@ -1189,17 +2263,28 @@ public sealed class MedievalWorldGenerator
                     var fbm = _riverMeanderNoise.GetNoise(pt.X * 1.6f + salt * 0.51f, pt.Y * 1.6f - salt * 0.43f) * 0.45f;
                     var desiredOffset = (sWave + fbm) * wobbleAmp * envelope;
 
-                    // Gently taper displacement down if nearing a static chunk/POI exclusion box.
+                    // Gently taper displacement down if nearing a static chunk/POI exclusion box or open sea.
+                    var mustStayOnLand = keepOnLand && t > 0.03f && t < 0.97f;
                     var chosen = pt;
-                    ReadOnlySpan<float> scales = [1f, 0.7f, 0.45f, 0.25f];
+                    ReadOnlySpan<float> scales = [1f, 0.7f, 0.45f, 0.25f, 0f];
                     for (var si = 0; si < scales.Length; si++)
                     {
                         var candidate = pt + perp * (desiredOffset * scales[si]);
-                        if (!IsInsideAnyBox(candidate, obstacles))
+                        if (IsInsideAnyZone(candidate, obstacles))
+                            continue;
+                        if (mustStayOnLand && scales[si] > 0f)
                         {
-                            chosen = candidate;
-                            break;
+                            var cTile = new Vector2i((int) MathF.Floor(candidate.X), (int) MathF.Floor(candidate.Y));
+                            var (cd, cont) = ComputeCoastAndContinentalness(cTile);
+                            if (cont < 0f || cd < 6f)
+                                continue;
+                            var mid = Vector2.Lerp(displaced[i - 1], candidate, 0.5f);
+                            if (IsOceanAt(mid))
+                                continue;
                         }
+
+                        chosen = candidate;
+                        break;
                     }
 
                     pt = chosen;
@@ -1212,9 +2297,17 @@ public sealed class MedievalWorldGenerator
         // One light averaging pass rounds off any transition near static obstacle boundaries.
         for (var i = 1; i < displaced.Length - 1; i++)
         {
+            var t = (float) i / (displaced.Length - 1);
             var avg = displaced[i - 1] * 0.2f + displaced[i] * 0.6f + displaced[i + 1] * 0.2f;
-            if (!IsInsideAnyBox(avg, obstacles))
-                displaced[i] = avg;
+            if (IsInsideAnyZone(avg, obstacles))
+                continue;
+            if (keepOnLand && t > 0.08f && t < 0.92f)
+            {
+                var cTile = new Vector2i((int) MathF.Floor(avg.X), (int) MathF.Floor(avg.Y));
+                if (ComputeCoastAndContinentalness(cTile).Cont < 0f)
+                    continue;
+            }
+            displaced[i] = avg;
         }
 
         var prev = displaced[0];
@@ -1313,7 +2406,7 @@ public sealed class MedievalWorldGenerator
         }
     }
 
-    private void CaptureProceduralRiversIntoEnd(MedievalRiverNodeData endNode, int salt, List<Box2> obstacles)
+    private void CaptureProceduralRiversIntoEnd(MedievalRiverNodeData endNode, int salt, List<MedievalWorldGenZone> obstacles)
     {
         var captureSq = endNode.CaptureRadius * endNode.CaptureRadius;
         for (var gi = 0; gi < _procRiverGroups.Count; gi++)
@@ -1356,7 +2449,7 @@ public sealed class MedievalWorldGenerator
     public MedievalWorldGenTerrainSample SampleTile(Vector2i tileIndices)
     {
         return SampleTileCore(
-            tileIndices, _roadSegments, _bridges, _riverSegments, _riverExclusionZones,
+            tileIndices, _roadSegments, _bridges, _riverSegments, _riverExclusionZoneShapes,
             precomputedCoastDist: null, precomputedCont: null,
             haloGrid: null, coastHaloPad: 0, coastHaloWidth: 0,
             riverHalo: null, riverHaloPad: 0, riverHaloWidth: 0,
@@ -1381,70 +2474,57 @@ public sealed class MedievalWorldGenerator
         Deep = 2
     }
 
-    // Bitflags stored in unified waterHalo grid (covers both rivers and lakes seamlessly):
+    // Bitflags stored in unified waterHalo grid (covers procedural, anchored, and painted water obstacles: rivers & lakes):
     private const byte WaterMaskIsLand = 1 << 0;
     private const byte WaterMaskIsRiver = 1 << 1;
-    private const byte WaterMaskIsLake = 1 << 2;
 
     private enum WaterMaskTarget : byte
     {
         LandBank = 0,
-        RiverLand = 1,
-        LakeLand = 2
+        RiverLand = 1
     }
 
     private static bool MatchesWaterTarget(byte cell, WaterMaskTarget target)
     {
         return target switch
         {
-            WaterMaskTarget.LandBank => (cell & WaterMaskIsLand) != 0 && (cell & WaterMaskIsRiver) == 0 && (cell & WaterMaskIsLake) == 0,
-            WaterMaskTarget.RiverLand => (cell & WaterMaskIsLand) != 0 && (cell & WaterMaskIsRiver) != 0,
-            _ => (cell & WaterMaskIsLand) != 0 && (cell & WaterMaskIsLake) != 0
+            WaterMaskTarget.LandBank => (cell & WaterMaskIsLand) != 0 && (cell & WaterMaskIsRiver) == 0,
+            _ => (cell & WaterMaskIsLand) != 0 && (cell & WaterMaskIsRiver) != 0
         };
-    }
-
-    private bool IsRawLakeAt(Vector2i tileIndices, float cont, bool isRiverChannel, IReadOnlyList<Box2> exclusionZones)
-    {
-        if (!Config.EnableLakes || isRiverChannel || cont <= 0.2f)
-            return false;
-
-        var worldPos = new Vector2(tileIndices.X + 0.5f, tileIndices.Y + 0.5f);
-        if (IsInsideAnyBox(worldPos, exclusionZones))
-            return false;
-
-        var rel = worldPos - WorldOrigin;
-        var lakeValue = _lakeNoise.GetNoise(rel.X, rel.Y);
-        if (lakeValue >= Config.LakeNoiseThreshold)
-            return false;
-
-        var elevNoise = _elevationNoise.GetNoise(rel.X, rel.Y);
-        var elevation = Math.Clamp(cont * 0.55f + elevNoise * 0.45f, -1.5f, 1.5f);
-        return elevation < Config.LakeMaxElevation;
     }
 
     private byte EvaluateWaterMaskCell(
         Vector2i tileIndices,
         float cont,
         IReadOnlyList<MedievalRiverSegment> riverSegments,
-        IReadOnlyList<Box2> exclusionZones)
+        IReadOnlyList<MedievalWorldGenZone> exclusionZones)
     {
         byte mask = 0;
         if (cont >= 0f)
             mask |= WaterMaskIsLand;
 
-        var isRiver = IsRiverChannelAt(tileIndices, riverSegments);
-        if (isRiver)
+        if (IsRiverChannelAt(tileIndices, riverSegments))
             mask |= WaterMaskIsRiver;
-        else if (IsRawLakeAt(tileIndices, cont, isRiverChannel: false, exclusionZones))
-            mask |= WaterMaskIsLake;
 
         return mask;
     }
 
-    private static bool IsRiverChannelAt(
+    private bool IsPaintedRiverAt(Vector2i tileIndices)
+    {
+        if (!Config.RiverMaskEnabled || ImageMaps?.HasRiverMask != true)
+            return false;
+
+        var rel = new Vector2(tileIndices.X + 0.5f, tileIndices.Y + 0.5f) - WorldOrigin;
+        var thr = Math.Clamp(Config.RiverMaskThreshold, 0.05f, 0.95f);
+        return ImageMaps.SampleRiverMask01(rel, _maxLandRadius) >= thr;
+    }
+
+    private bool IsRiverChannelAt(
         Vector2i tileIndices,
         IReadOnlyList<MedievalRiverSegment> riverSegments)
     {
+        if (IsPaintedRiverAt(tileIndices))
+            return true;
         if (riverSegments.Count == 0)
             return false;
 
@@ -1457,7 +2537,7 @@ public sealed class MedievalWorldGenerator
         IReadOnlyList<MedievalRoadSegment> roadSegments,
         IReadOnlyList<MedievalBridgePlacement> bridges,
         IReadOnlyList<MedievalRiverSegment> riverSegments,
-        IReadOnlyList<Box2> exclusionZones,
+        IReadOnlyList<MedievalWorldGenZone> exclusionZones,
         float? precomputedCoastDist,
         float? precomputedCont,
         float[]? haloGrid,
@@ -1489,8 +2569,8 @@ public sealed class MedievalWorldGenerator
         {
             var deepProto = GetBiomeProto(MedievalWorldGenBiome.DeepOcean);
             return new MedievalWorldGenTerrainSample(
-                continentalness, -1.5f, 0f, 0f, 0f, 0f, coastDistance,
-                IsWater: true, IsRiver: false, IsLake: false, IsRoad: false, IsBridge: false,
+                continentalness, -1.5f, 0f, 0f, 0f, coastDistance,
+                IsWater: true, IsRiver: false, IsRoad: false, IsBridge: false,
                 MedievalTemperatureBand.Normal, MedievalWorldGenBiome.DeepOcean,
                 deepProto?.Tile ?? "Space", deepProto?.WaterEntity);
         }
@@ -1499,12 +2579,34 @@ public sealed class MedievalWorldGenerator
         var regionRel = SampleVoronoiBiomeCenter(rel, tileIndices);
         var elevNoise = _elevationNoise.GetNoise(rel.X, rel.Y);
         var elevation = Math.Clamp(continentalness * 0.55f + elevNoise * 0.45f, -1.5f, 1.5f);
+        if (ImageMaps?.HasHeightmap == true && Config.HeightmapBlend > 0f)
+        {
+            var h01 = ImageMaps.SampleHeightmap01(rel, _maxLandRadius);
+            var imgElev = (h01 * 2f - 1f) * 1.15f;
+            var targetElev = continentalness >= 0f
+                ? MathF.Max(-0.35f, imgElev)
+                : MathF.Min(-0.15f, continentalness * 0.8f);
+            var blend = Math.Clamp(Config.HeightmapBlend, 0f, 1f);
+            elevation = Math.Clamp(elevation + (targetElev - elevation) * blend, -1.5f, 1.5f);
+        }
+
         var temperature = _temperatureNoise.GetNoise(regionRel.X, regionRel.Y);
         var humidity = _humidityNoise.GetNoise(regionRel.X, regionRel.Y);
         var tempBand = ClassifyTemperatureBand(temperature);
 
+        MedievalWorldGenBiome? paintedBiome = null;
+        if (Config.BiomeMapEnabled && ImageMaps?.HasBiomeMap == true &&
+            ImageMaps.TrySampleBiome(
+                rel, _maxLandRadius, tileIndices, Seed,
+                BiomeDiffusionRadiusTiles, BiomeDiffusionStrength, _biomeDiffusionNoise,
+                out var pb))
+        {
+            paintedBiome = pb;
+            // Derive climate band from painted biome so cold zones automatically get rocky beaches (FloorCave).
+            tempBand = MedievalWorldGenImageMaps.DeriveTemperatureBand(pb);
+        }
+
         var riverRidge = 1f - MathF.Abs(_riverNoise.GetNoise(rel.X, rel.Y));
-        var lakeValue = _lakeNoise.GetNoise(rel.X, rel.Y);
 
         var bandNoise01 = Math.Clamp(_coastBandNoise.GetNoise(rel.X, rel.Y) * 0.5f + 0.5f, 0f, 1f);
         // Lower-frequency noise for shallow depth bands prevents checkerboard 1-tile jumps along diagonal banks.
@@ -1513,8 +2615,6 @@ public sealed class MedievalWorldGenerator
         var localSandWaterWidth = CoastSandWaterMinTiles + (int) MathF.Round((CoastSandWaterMaxTiles - CoastSandWaterMinTiles) * bandNoise01);
         var localRiverBeachWidth = RiverBeachMinTiles + (int) MathF.Round((RiverBeachMaxTiles - RiverBeachMinTiles) * bandNoise01);
         var localRiverShallowWidth = RiverShallowMinTiles + (int) MathF.Round((RiverShallowMaxTiles - RiverShallowMinTiles) * depthNoise01);
-        var localLakeBeachWidth = LakeBeachMinTiles + (int) MathF.Round((LakeBeachMaxTiles - LakeBeachMinTiles) * bandNoise01);
-        var localLakeShallowWidth = LakeShallowMinTiles + (int) MathF.Round((LakeShallowMaxTiles - LakeShallowMinTiles) * depthNoise01);
 
         var coastalLayer = CoastalLayer.None;
 
@@ -1550,32 +2650,26 @@ public sealed class MedievalWorldGenerator
                 coastalLayer = CoastalLayer.DryBeach;
         }
 
-        var excludedFromProcWater = IsInsideAnyBox(worldPos, exclusionZones);
+        var excludedFromProcWater = IsInsideAnyZone(worldPos, exclusionZones);
         bool isRiverChannel;
-        bool isRawLake;
         if (riverHalo != null)
         {
             var rv = riverHalo[(ly + riverHaloPad) * riverHaloWidth + (lx + riverHaloPad)];
             isRiverChannel = (rv & WaterMaskIsRiver) != 0;
-            isRawLake = (rv & WaterMaskIsLake) != 0;
         }
         else
         {
             isRiverChannel = IsRiverChannelAt(tileIndices, riverSegments);
-            isRawLake = !excludedFromProcWater && Config.EnableLakes && !isRiverChannel &&
-                        continentalness > 0.2f && lakeValue < Config.LakeNoiseThreshold && elevation < Config.LakeMaxElevation;
         }
 
         var isRiver = false;
         var isRiverBeach = false;
-        var isLakeBeach = false;
         var isRiverCoastExit = false;
         var riverDepth = RiverDepth.None;
-        var lakeDepth = RiverDepth.None;
-        var isLake = false;
         var isRoad = false;
         var isBridge = false;
 
+        var hasAnyWaterMask = riverSegments.Count > 0 || (Config.RiverMaskEnabled && ImageMaps?.HasRiverMask == true);
         if (coastalLayer == CoastalLayer.None)
         {
             if (isRiverChannel)
@@ -1585,42 +2679,20 @@ public sealed class MedievalWorldGenerator
                     tileIndices, riverHalo, riverHaloPad, riverHaloWidth, lx, ly,
                     localRiverShallowWidth, RiverShallowMaxTiles, riverSegments, exclusionZones);
             }
-            else if (isRawLake)
+            else if (RiverBeachMaxTiles > 0 && hasAnyWaterMask && localRiverBeachWidth > 0)
             {
-                isLake = true;
-                lakeDepth = ComputeWaterDepth(
-                    tileIndices, riverHalo, riverHaloPad, riverHaloWidth, lx, ly,
-                    localLakeShallowWidth, LakeShallowMaxTiles, riverSegments, exclusionZones);
-            }
-            else
-            {
-                if (RiverBeachMaxTiles > 0 && riverSegments.Count > 0 && localRiverBeachWidth > 0)
-                {
-                    var distToRiverSq = riverHalo != null
-                        ? FindNearestWaterTargetDistSqCached(riverHalo, riverHaloPad, riverHaloWidth, lx, ly, WaterMaskTarget.RiverLand, RiverBeachMaxTiles)
-                        : FindNearestWaterMaskDistSqDirect(tileIndices, WaterMaskTarget.RiverLand, RiverBeachMaxTiles, riverSegments, exclusionZones);
+                var distToRiverSq = riverHalo != null
+                    ? FindNearestWaterTargetDistSqCached(riverHalo, riverHaloPad, riverHaloWidth, lx, ly, WaterMaskTarget.RiverLand, RiverBeachMaxTiles)
+                    : FindNearestWaterMaskDistSqDirect(tileIndices, WaterMaskTarget.RiverLand, RiverBeachMaxTiles, riverSegments, exclusionZones);
 
-                    if (distToRiverSq <= localRiverBeachWidth * localRiverBeachWidth)
-                        isRiverBeach = true;
-                }
-
-                if (!isRiverBeach && LakeBeachMaxTiles > 0 && Config.EnableLakes && localLakeBeachWidth > 0)
-                {
-                    var distToLakeSq = riverHalo != null
-                        ? FindNearestWaterTargetDistSqCached(riverHalo, riverHaloPad, riverHaloWidth, lx, ly, WaterMaskTarget.LakeLand, LakeBeachMaxTiles)
-                        : FindNearestWaterMaskDistSqDirect(tileIndices, WaterMaskTarget.LakeLand, LakeBeachMaxTiles, riverSegments, exclusionZones);
-
-                    if (distToLakeSq <= localLakeBeachWidth * localLakeBeachWidth)
-                        isLakeBeach = true;
-                }
+                if (distToRiverSq <= localRiverBeachWidth * localRiverBeachWidth)
+                    isRiverBeach = true;
             }
         }
         else if (coastalLayer is CoastalLayer.DryBeach or CoastalLayer.ShallowRiver or CoastalLayer.DeepSeabed or CoastalLayer.ShallowsWater && isRiverChannel)
         {
             isRiver = true;
             isRiverCoastExit = true;
-            // On DryBeach and ShallowRiver, keep shallow river water along the banks so it connects seamlessly
-            // with the continent beach's shallow water strip instead of cutting off abruptly!
             if (coastalLayer is CoastalLayer.DryBeach or CoastalLayer.ShallowRiver)
             {
                 riverDepth = ComputeWaterDepth(
@@ -1634,7 +2706,7 @@ public sealed class MedievalWorldGenerator
         }
 
         var isWater = coastalLayer is CoastalLayer.ShallowRiver or CoastalLayer.DeepSeabed or CoastalLayer.ShallowsWater or CoastalLayer.ShallowsEmpty or CoastalLayer.DeepOcean
-                      || isRiver || isLake;
+                      || isRiver;
 
         var isColdCoast = tempBand is MedievalTemperatureBand.VeryCold or MedievalTemperatureBand.Cold;
         var beachBiomeType = isColdCoast ? MedievalWorldGenBiome.RockyBeach : MedievalWorldGenBiome.Beach;
@@ -1644,15 +2716,16 @@ public sealed class MedievalWorldGenerator
             biome = MedievalWorldGenBiome.DeepOcean;
         else if (isRiver)
             biome = MedievalWorldGenBiome.River;
-        else if (isLake)
-            biome = MedievalWorldGenBiome.Lake;
-        else if (coastalLayer != CoastalLayer.None || isRiverBeach || isLakeBeach)
+        else if (coastalLayer != CoastalLayer.None || isRiverBeach)
             biome = beachBiomeType;
+        else if (paintedBiome.HasValue)
+            biome = paintedBiome.Value;
         else
             biome = PickLandBiome(tempBand, elevation, humidity);
 
         // Clean straight rectangular bridges win over water/river/coast; roads only paint dry land.
         var distToRoad = float.MaxValue;
+        var paintedRoadEdge = false;
         var bridgeKind = MedievalBridgeKind.Wood;
         if (Config.EnableBridges && bridges.Count > 0 && TryGetBridgeAtTile(tileIndices, bridges, out bridgeKind))
         {
@@ -1667,6 +2740,31 @@ public sealed class MedievalWorldGenerator
                 isRoad = true;
         }
 
+        // Manual painted RoadMask layer (with optional automatic bridges across painted/procedural rivers & lakes).
+        if (!isBridge && !isRoad && Config.RoadMaskEnabled && ImageMaps?.HasRoadMask == true && coastalLayer != CoastalLayer.DeepOcean)
+        {
+            var rThr = Math.Clamp(Config.RoadMaskThreshold, 0.05f, 0.95f);
+            var rVal = ImageMaps.SampleRoadMask01(rel, _maxLandRadius);
+            if (rVal >= rThr)
+            {
+                if (isWater && Config.PaintedRoadAutoBridges && coastalLayer != CoastalLayer.ShallowsEmpty)
+                {
+                    isBridge = true;
+                    isRoad = true;
+                    isWater = false;
+                    // Keep each painted bridge crossing coherent (Wood or Stone) using a 32x32 cell hash.
+                    bridgeKind = Hash01(Seed, tileIndices.X >> 5, tileIndices.Y >> 5, 443) < Config.StoneBridgeChance
+                        ? MedievalBridgeKind.Stone
+                        : MedievalBridgeKind.Wood;
+                }
+                else if (!isWater && coastalLayer != CoastalLayer.ShallowsEmpty)
+                {
+                    isRoad = true;
+                    paintedRoadEdge = rVal < rThr + 0.14f && Hash01(Seed, tileIndices.X, tileIndices.Y, 9) > 0.55f;
+                }
+            }
+        }
+
         string tileId;
         string? waterEntity = null;
 
@@ -1676,7 +2774,7 @@ public sealed class MedievalWorldGenerator
         }
         else if (isRoad)
         {
-            var isEdge = distToRoad > Config.RoadWidth * 0.38f && Hash01(Seed, tileIndices.X, tileIndices.Y, 9) > 0.55f;
+            var isEdge = paintedRoadEdge || (distToRoad > Config.RoadWidth * 0.38f && Hash01(Seed, tileIndices.X, tileIndices.Y, 9) > 0.55f);
             tileId = isEdge ? Config.RoadEdgeTile : Config.RoadTile;
         }
         else if (isRiverCoastExit)
@@ -1719,20 +2817,6 @@ public sealed class MedievalWorldGenerator
                 waterEntity = rp?.DeepWaterEntity ?? "MedievalWaterDeepDarkEntity";
             }
         }
-        else if (isLake)
-        {
-            var lp = GetBiomeProto(MedievalWorldGenBiome.Lake);
-            if (lakeDepth == RiverDepth.Shallow)
-            {
-                tileId = lp?.Tile ?? "FloorDesert";
-                waterEntity = lp?.WaterEntity ?? "FloorWaterEntity";
-            }
-            else
-            {
-                tileId = lp?.DeepWaterTile ?? "InvisibleFloorSpace";
-                waterEntity = lp?.DeepWaterEntity ?? "MedievalWaterDeepDarkEntity";
-            }
-        }
         else if (coastalLayer is CoastalLayer.ShallowRiver or CoastalLayer.DeepSeabed or CoastalLayer.ShallowsWater or CoastalLayer.ShallowsEmpty)
         {
             var bp = GetBiomeProto(beachBiomeType);
@@ -1767,9 +2851,7 @@ public sealed class MedievalWorldGenerator
             var bp = GetBiomeProto(biome);
             if (bp != null)
             {
-                tileId = !string.IsNullOrEmpty(bp.VariantTile) && Hash01(Seed, tileIndices.X, tileIndices.Y, 3) < bp.VariantChance
-                    ? bp.VariantTile
-                    : bp.Tile;
+                tileId = SelectBiomeTile(bp, tileIndices);
                 waterEntity = bp.WaterEntity;
             }
             else
@@ -1784,11 +2866,9 @@ public sealed class MedievalWorldGenerator
             temperature,
             humidity,
             riverRidge,
-            lakeValue,
             coastDistance,
             isWater,
             isRiver,
-            isLake,
             isRoad,
             isBridge,
             tempBand,
@@ -1878,6 +2958,56 @@ public sealed class MedievalWorldGenerator
         return MedievalTemperatureBand.VeryWarm;
     }
 
+    private string SelectBiomeTile(MedievalWorldGenBiomePrototype bp, Vector2i tileIndices)
+    {
+        if (bp.TileVariants.Count > 0)
+        {
+            var total = 0f;
+            for (var i = 0; i < bp.TileVariants.Count; i++)
+            {
+                var v = bp.TileVariants[i];
+                if (!string.IsNullOrEmpty(v.Tile) && v.Chance > 0f)
+                    total += v.Chance;
+            }
+
+            if (total > 0f)
+            {
+                var roll = Hash01(Seed, tileIndices.X, tileIndices.Y, 3);
+                var acc = 0f;
+                if (total <= 1f)
+                {
+                    for (var i = 0; i < bp.TileVariants.Count; i++)
+                    {
+                        var v = bp.TileVariants[i];
+                        if (string.IsNullOrEmpty(v.Tile) || v.Chance <= 0f)
+                            continue;
+                        acc += v.Chance;
+                        if (roll < acc)
+                            return v.Tile;
+                    }
+                    return bp.Tile;
+                }
+
+                // Total > 1: normalize as relative weights so all variants stay reachable.
+                var target = roll * total;
+                for (var i = 0; i < bp.TileVariants.Count; i++)
+                {
+                    var v = bp.TileVariants[i];
+                    if (string.IsNullOrEmpty(v.Tile) || v.Chance <= 0f)
+                        continue;
+                    acc += v.Chance;
+                    if (target < acc)
+                        return v.Tile;
+                }
+            }
+        }
+
+        if (!string.IsNullOrEmpty(bp.VariantTile) && Hash01(Seed, tileIndices.X, tileIndices.Y, 3) < bp.VariantChance)
+            return bp.VariantTile;
+
+        return bp.Tile;
+    }
+
     private MedievalWorldGenBiome PickLandBiome(MedievalTemperatureBand tempBand, float elevation, float humidity)
     {
         switch (tempBand)
@@ -1927,6 +3057,29 @@ public sealed class MedievalWorldGenerator
 
         if (distFromOrigin >= _maxLandRadius)
             return (_maxLandRadius - distFromOrigin, -1.5f);
+
+        if (ImageMaps?.HasContinentMask == true)
+        {
+            var threshold = Math.Clamp(Config.ContinentMaskThreshold, 0.05f, 0.95f);
+            var edgeWarp = MathF.Max(0f, Config.ContinentMaskEdgeWarp);
+            var sampleRel = rel;
+            if (edgeWarp > 0.01f)
+            {
+                sampleRel = new Vector2(
+                    rel.X + _shapeWarpX.GetNoise(rel.X, rel.Y) * edgeWarp,
+                    rel.Y + _shapeWarpY.GetNoise(rel.X, rel.Y) * edgeWarp);
+            }
+
+            var mask01 = ImageMaps.SampleContinentMask01(sampleRel, _maxLandRadius);
+            var signedDist = (mask01 - threshold) * 48f;
+            if (mask01 < threshold)
+                return (signedDist, -1.0f);
+
+            var maskCont = (mask01 - threshold) / MathF.Max(0.05f, 1f - threshold);
+            var rawCont = _continentalNoise.GetNoise(rel.X, rel.Y);
+            var contMasked = Math.Clamp(0.02f + maskCont * 1.15f + rawCont * Math.Clamp(maskCont * 0.2f, 0f, 0.16f), 0.01f, 1.5f);
+            return (signedDist, contMasked);
+        }
 
         // Rotate into seed-oriented ellipse so continents are elongated & asymmetric instead of circles.
         var rotX = rel.X * _continentCos - rel.Y * _continentSin;
@@ -1989,7 +3142,7 @@ public sealed class MedievalWorldGenerator
                 var wx = originX + rx;
                 var sampleTile = new Vector2i(wx + step / 2, wy + step / 2);
                 var cont = ComputeCoastAndContinentalness(sampleTile).Cont;
-                var solid = cont >= 0f && !IsRiverChannelAt(sampleTile, _riverSegments) && !IsRawLakeAt(sampleTile, cont, false, _riverExclusionZones);
+                var solid = cont >= 0f && !IsRiverChannelAt(sampleTile, _riverSegments);
 
                 if (solid && !inRun)
                 {
@@ -2084,7 +3237,7 @@ public sealed class MedievalWorldGenerator
         int localShallowWidth,
         int maxShallowWidth,
         IReadOnlyList<MedievalRiverSegment> riverSegments,
-        IReadOnlyList<Box2> exclusionZones)
+        IReadOnlyList<MedievalWorldGenZone> exclusionZones)
     {
         if (localShallowWidth <= 0)
             return RiverDepth.Deep;
@@ -2140,7 +3293,7 @@ public sealed class MedievalWorldGenerator
         WaterMaskTarget target,
         int maxRadius,
         IReadOnlyList<MedievalRiverSegment> riverSegments,
-        IReadOnlyList<Box2> exclusionZones)
+        IReadOnlyList<MedievalWorldGenZone> exclusionZones)
     {
         if (maxRadius <= 0)
             return int.MaxValue;
@@ -2186,8 +3339,8 @@ public sealed class MedievalWorldGenerator
         {
             var deepProto = GetBiomeProto(MedievalWorldGenBiome.DeepOcean);
             var spaceSample = new MedievalWorldGenTerrainSample(
-                -1.5f, -1.5f, 0f, 0f, 0f, 0f, IslandRadius - minDist,
-                IsWater: true, IsRiver: false, IsLake: false, IsRoad: false, IsBridge: false,
+                -1.5f, -1.5f, 0f, 0f, 0f, IslandRadius - minDist,
+                IsWater: true, IsRiver: false, IsRoad: false, IsBridge: false,
                 MedievalTemperatureBand.Normal, MedievalWorldGenBiome.DeepOcean,
                 deepProto?.Tile ?? "Space", deepProto?.WaterEntity);
             Array.Fill(samples, spaceSample);
@@ -2239,7 +3392,9 @@ public sealed class MedievalWorldGenerator
 
         byte[]? waterHalo = null;
         var waterHaloWidth = width + waterHaloPad * 2;
-        var needWaterHalo = waterHaloPad > 0 && (localRivers.Count > 0 || Config.EnableLakes);
+        var needWaterHalo = waterHaloPad > 0 &&
+            (localRivers.Count > 0 ||
+             (Config.RiverMaskEnabled && ImageMaps?.HasRiverMask == true));
         if (needWaterHalo)
         {
             var waterHaloHeight = height + waterHaloPad * 2;
@@ -2276,6 +3431,7 @@ public sealed class MedievalWorldGenerator
             }
         }
 
+        var hasAnyBridgeInPlan = false;
         for (var ly = 0; ly < height; ly++)
         {
             for (var lx = 0; lx < width; lx++)
@@ -2294,6 +3450,8 @@ public sealed class MedievalWorldGenerator
 
                 samples[idx] = sample;
                 biomeCounts[(int) sample.Biome]++;
+                if (sample.IsBridge)
+                    hasAnyBridgeInPlan = true;
 
                 if (sample.IsWater && !string.IsNullOrEmpty(sample.WaterEntityProto))
                 {
@@ -2308,7 +3466,7 @@ public sealed class MedievalWorldGenerator
 
         // Seamless bridge railings & edge seabed tiles beneath water bordering bridges (including across chunk edges).
         // Shallow water uses BridgeWaterEdgeTile (FloorSandDesert); deep water uses shallow seabed (InvisibleFloorSpace).
-        if (Config.EnableBridges && localBridges.Count > 0)
+        if (hasAnyBridgeInPlan && (Config.EnableBridges || (Config.RoadMaskEnabled && Config.PaintedRoadAutoBridges && ImageMaps?.HasRoadMask == true)))
         {
             Dictionary<Vector2i, MedievalWorldGenTerrainSample>? borderCache = null;
 
@@ -2542,6 +3700,84 @@ public sealed class MedievalWorldGenerator
             }
         }
 
+        // Emit radius-coverage zone anchor objects (e.g. ambient music emitters covering an entire zone).
+        if (_coveragePlacements.Count > 0)
+        {
+            var maxX = tileOrigin.X + width;
+            var maxY = tileOrigin.Y + height;
+            for (var ci = 0; ci < _coveragePlacements.Count; ci++)
+            {
+                var (zone, pts) = _coveragePlacements[ci];
+                if (string.IsNullOrWhiteSpace(zone.PrototypeId))
+                    continue;
+                for (var pi = 0; pi < pts.Count; pi++)
+                {
+                    var pt = pts[pi];
+                    if (pt.X < tileOrigin.X || pt.X >= maxX || pt.Y < tileOrigin.Y || pt.Y >= maxY)
+                        continue;
+                    features.Add(new MedievalPlannedFeature(
+                        new Vector2i(pt.X - tileOrigin.X, pt.Y - tileOrigin.Y),
+                        zone.PrototypeId.Trim(),
+                        Angle.Zero,
+                        BlocksSpawn: false,
+                        Anchor: true));
+                }
+            }
+        }
+
+        // Emit painted ambient-layer emitter anchor objects (skipping disabled & priority-suppressed emitters).
+        if (_ambientPlacements.Count > 0)
+        {
+            var maxX = tileOrigin.X + width;
+            var maxY = tileOrigin.Y + height;
+            for (var ai = 0; ai < _ambientPlacements.Count; ai++)
+            {
+                var (layer, activePts, _, _) = _ambientPlacements[ai];
+                if (!layer.Enabled || string.IsNullOrWhiteSpace(layer.PrototypeId))
+                    continue;
+                var proto = layer.PrototypeId.Trim();
+                for (var pi = 0; pi < activePts.Count; pi++)
+                {
+                    var pt = activePts[pi];
+                    if (pt.X < tileOrigin.X || pt.X >= maxX || pt.Y < tileOrigin.Y || pt.Y >= maxY)
+                        continue;
+                    features.Add(new MedievalPlannedFeature(
+                        new Vector2i(pt.X - tileOrigin.X, pt.Y - tileOrigin.Y),
+                        proto,
+                        Angle.Zero,
+                        BlocksSpawn: false,
+                        Anchor: true));
+                }
+            }
+        }
+
+        // Emit upright (unrotated) prototypes along authored spawn curves and continuous 4-connected location lines.
+        if (_spawnCurvePlacements.Count > 0)
+        {
+            var maxX = tileOrigin.X + width;
+            var maxY = tileOrigin.Y + height;
+            for (var ci = 0; ci < _spawnCurvePlacements.Count; ci++)
+            {
+                var (curve, pts) = _spawnCurvePlacements[ci];
+                if (!curve.Enabled)
+                    continue;
+                for (var pi = 0; pi < pts.Count; pi++)
+                {
+                    var (pt, proto) = pts[pi];
+                    if (string.IsNullOrWhiteSpace(proto))
+                        continue;
+                    if (pt.X < tileOrigin.X || pt.X >= maxX || pt.Y < tileOrigin.Y || pt.Y >= maxY)
+                        continue;
+                    features.Add(new MedievalPlannedFeature(
+                        new Vector2i(pt.X - tileOrigin.X, pt.Y - tileOrigin.Y),
+                        proto,
+                        Angle.Zero,
+                        BlocksSpawn: curve.BlocksSpawn,
+                        Anchor: true));
+                }
+            }
+        }
+
         return (samples, dominant, features);
     }
 
@@ -2584,16 +3820,16 @@ public sealed class MedievalWorldGenerator
         return result;
     }
 
-    private List<Box2> CollectExclusionZones(Box2 regionBounds)
+    private List<MedievalWorldGenZone> CollectExclusionZones(Box2 regionBounds)
     {
-        var result = new List<Box2>();
-        if (_riverExclusionZones.Count == 0)
+        var result = new List<MedievalWorldGenZone>();
+        if (_riverExclusionZoneShapes.Count == 0)
             return result;
 
-        for (var i = 0; i < _riverExclusionZones.Count; i++)
+        for (var i = 0; i < _riverExclusionZoneShapes.Count; i++)
         {
-            if (_riverExclusionZones[i].Intersects(regionBounds))
-                result.Add(_riverExclusionZones[i]);
+            if (_riverExclusionZoneShapes[i].Intersects(regionBounds))
+                result.Add(_riverExclusionZoneShapes[i]);
         }
 
         return result;
@@ -2629,17 +3865,13 @@ public sealed class MedievalWorldGenerator
         return false;
     }
 
-    private bool TryFindFirstLineRiverIntersection(Vector2 a, Vector2 b, out Vector2 hitPoint, out Vector2 riverDir)
+    private List<(Vector2 Hit, Vector2 RiverDir)> FindAllLineRiverIntersections(Vector2 a, Vector2 b, float minSepTiles)
     {
-        hitPoint = Vector2.Zero;
-        riverDir = Vector2.UnitX;
+        var raw = new List<(float T, Vector2 Hit, Vector2 Dir)>();
         if (_riverSegments.Count == 0)
-            return false;
+            return new List<(Vector2, Vector2)>(0);
 
         var lineBounds = new Box2(Vector2.Min(a, b), Vector2.Max(a, b));
-        var bestT = float.MaxValue;
-        var found = false;
-
         for (var i = 0; i < _riverSegments.Count; i++)
         {
             var seg = _riverSegments[i];
@@ -2649,17 +3881,34 @@ public sealed class MedievalWorldGenerator
             if (!TrySegmentIntersection(a, b, seg.Start, seg.End, out var t, out var pt))
                 continue;
 
-            if (t < bestT)
-            {
-                bestT = t;
-                hitPoint = pt;
-                var d = seg.End - seg.Start;
-                riverDir = d.LengthSquared() > 0.0001f ? Vector2.Normalize(d) : Vector2.UnitX;
-                found = true;
-            }
+            var d = seg.End - seg.Start;
+            var dir = d.LengthSquared() > 0.0001f ? Vector2.Normalize(d) : Vector2.UnitX;
+            raw.Add((t, pt, dir));
         }
 
-        return found;
+        if (raw.Count == 0)
+            return new List<(Vector2, Vector2)>(0);
+
+        raw.Sort(static (x, y) => x.T.CompareTo(y.T));
+        var dedup = new List<(Vector2 Hit, Vector2 RiverDir)>(raw.Count);
+        var minSepSq = minSepTiles * minSepTiles;
+        for (var i = 0; i < raw.Count; i++)
+        {
+            var keep = true;
+            for (var j = 0; j < dedup.Count; j++)
+            {
+                if (Vector2.DistanceSquared(dedup[j].Hit, raw[i].Hit) < minSepSq)
+                {
+                    keep = false;
+                    break;
+                }
+            }
+
+            if (keep)
+                dedup.Add((raw[i].Hit, raw[i].Dir));
+        }
+
+        return dedup;
     }
 
     private static bool TrySegmentIntersection(Vector2 a, Vector2 b, Vector2 c, Vector2 d, out float tOut, out Vector2 hit)
@@ -2684,11 +3933,11 @@ public sealed class MedievalWorldGenerator
         return true;
     }
 
-    private static bool IsInsideAnyBox(Vector2 point, IReadOnlyList<Box2> boxes)
+    private static bool IsInsideAnyZone(Vector2 point, IReadOnlyList<MedievalWorldGenZone> zones)
     {
-        for (var i = 0; i < boxes.Count; i++)
+        for (var i = 0; i < zones.Count; i++)
         {
-            if (boxes[i].Contains(point))
+            if (zones[i].Contains(point))
                 return true;
         }
 

@@ -1,7 +1,4 @@
-# Per-biome tiles, water overlays, and allowed spawnable environment objects.
-# Add, remove, or tune any entities in features[] purely in YAML without C# edits!
-
-# --- Ocean, Freshwater & Unified Beaches ---
+# Saved by SPWorldGen — per-biome tiles, water overlays, beach layers & spawnable objects.
 
 - type: medievalWorldGenBiome
   id: BiomeDeepOcean
@@ -21,22 +18,10 @@
   features: []
 
 - type: medievalWorldGenBiome
-  id: BiomeLake
-  tile: FloorDesert
-  waterEntity: FloorWaterEntity
-  deepWaterTile: InvisibleFloorSpace
-  deepWaterEntity: MedievalWaterDeepDarkEntity
-  isWater: true
-  temperatureBand: Normal
-  features: []
-
-# Normal (warm/temperate) sandy beach containing all coastal water transition layers.
-- type: medievalWorldGenBiome
   id: BiomeBeach
   tile: FloorDesert2
   variantTile: FloorDesert3
   variantChance: 0.35
-  isWater: false
   temperatureBand: Normal
   beachLayers:
     shallowRiverTile: FloorDesert
@@ -57,11 +42,9 @@
     randomRotation: true
     salt: 1
 
-# Rocky beach for cold biomes (VeryCold / Cold): uses FloorCave instead of sand!
 - type: medievalWorldGenBiome
   id: BiomeRockyBeach
   tile: FloorCave
-  isWater: false
   temperatureBand: Cold
   beachLayers:
     shallowRiverTile: FloorDesert
@@ -82,8 +65,6 @@
     blocksSpawn: true
     randomRotation: true
     salt: 1
-
-# --- VeryCold Band (snow & frozen lands) ---
 
 - type: medievalWorldGenBiome
   id: BiomeSnow
@@ -110,8 +91,6 @@
     blocksSpawn: false
     randomRotation: true
     salt: 2
-
-# --- Cold Band (transition buffer between Snow and Normal) ---
 
 - type: medievalWorldGenBiome
   id: BiomeTundra
@@ -176,8 +155,6 @@
     randomRotation: true
     salt: 3
 
-# --- Normal Band (temperate heartland) ---
-
 - type: medievalWorldGenBiome
   id: BiomePlains
   tile: FloorPlanetGrass
@@ -234,16 +211,15 @@
 
 - type: medievalWorldGenBiome
   id: BiomeSwamp
-  tile: FloorGrassDark
-  variantTile: FloorPlanetDirt
-  variantChance: 0.20
+  tile: MedievalFloorPlanetGrass3
+  variantTile: MedievalFloorPlanetGrass4
+  variantChance: 0.2
   temperatureBand: Normal
   features:
   - id: swamp_trees
     prototypes:
     - MedievalFloraTree05
     - MedievalFloraTree06
-    - MedievalMushroomTree11
     chance: 0.28
     cellSize: 4
     blocksSpawn: true
@@ -262,7 +238,7 @@
   id: BiomeHills
   tile: FloorPlanetDirt
   variantTile: FloorDirt
-  variantChance: 0.30
+  variantChance: 0.3
   temperatureBand: Normal
   features:
   - id: hill_rocks
@@ -299,13 +275,11 @@
     - MedievalDecorBigRock2
     - MedievalDecorBigRock3
     - MedievalDecorMediumRock1
-    chance: 0.30
+    chance: 0.3
     cellSize: 2
     blocksSpawn: true
     randomRotation: true
     salt: 1
-
-# --- Warm Band (transition buffer between Normal and Desert) ---
 
 - type: medievalWorldGenBiome
   id: BiomeSavanna
@@ -353,19 +327,17 @@
     prototypes:
     - MedievalFloraTreeCactus1
     - MedievalFloraTreeCactus2
-    chance: 0.10
+    chance: 0.1
     cellSize: 5
     blocksSpawn: true
     randomRotation: true
     salt: 2
 
-# --- VeryWarm Band (hot desert — separated from Snow by Cold, Normal, Warm) ---
-
 - type: medievalWorldGenBiome
   id: BiomeDesert
   tile: FloorDesert
   variantTile: FloorDesert2
-  variantChance: 0.40
+  variantChance: 0.4
   temperatureBand: VeryWarm
   features:
   - id: desert_cacti
@@ -384,7 +356,7 @@
     prototypes:
     - MedievalDecorMediumRock1
     - MedievalDecorMediumRock2
-    chance: 0.10
+    chance: 0.1
     cellSize: 5
     blocksSpawn: true
     randomRotation: true
