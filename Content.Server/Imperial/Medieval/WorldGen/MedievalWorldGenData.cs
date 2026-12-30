@@ -23,9 +23,32 @@ public readonly record struct MedievalRoadSegment(
     Box2 Bounds,
     MedievalBridgeKind BridgeKind = MedievalBridgeKind.Wood);
 
+public sealed record MedievalRoadTypeData(
+    string Id,
+    byte ByteId,
+    string Name,
+    string Tile,
+    string EdgeTile = "",
+    string ColorHex = "#8c6239",
+    byte R = 140,
+    byte G = 98,
+    byte B = 57,
+    string BridgeKind = "Auto");
+
+public sealed record MedievalBridgeOverrideData(
+    string Id,
+    float AnchorX,
+    float AnchorY,
+    bool Disabled = false,
+    string Kind = "Auto",
+    string Orientation = "Auto",
+    int WidthTiles = 0,
+    float? ArchOffsetTiles = null,
+    float RotationDegrees = 0f);
+
 /// <summary>
 /// Bank-to-bank bridge placement spanning a river along a cardinal axis (East-West or North-South)
-/// with optional gentle center-only arch curvature (both bank approaches remain strictly straight).
+/// with optional gentle center-only arch curvature and mapper rotation/override support.
 /// </summary>
 public readonly record struct MedievalBridgePlacement(
     int MinTileX,
@@ -38,42 +61,106 @@ public readonly record struct MedievalBridgePlacement(
     bool IsHorizontal,
     MedievalBridgeKind Kind,
     float ArchOffsetTiles,
-    Box2 QueryBounds)
+    Box2 QueryBounds,
+    float RotationDegrees = 0f,
+    int WidthTiles = 0,
+    string OverrideId = "",
+    float OrigCenterX = 0f,
+    float OrigCenterY = 0f)
 {
     public bool ContainsTile(int tx, int ty)
     {
+        if (MathF.Abs(RotationDegrees) <= 0.05f)
+        {
+            if (IsHorizontal)
+            {
+                if (tx < MinTileX || tx > MaxTileX)
+                    return false;
+
+                var shift = ComputeShift(tx - MinTileX, MaxTileX - MinTileX);
+                return ty >= MinTileY + shift && ty <= MaxTileY + shift;
+            }
+            else
+            {
+                if (ty < MinTileY || ty > MaxTileY)
+                    return false;
+
+                var shift = ComputeShift(ty - MinTileY, MaxTileY - MinTileY);
+                return tx >= MinTileX + shift && tx <= MaxTileX + shift;
+            }
+        }
+
+        // Inverse-rotate tile center into the bridge's unrotated local frame to prevent gaps at diagonal angles.
+        var rad = -RotationDegrees * (MathF.PI / 180f);
+        var cos = MathF.Cos(rad);
+        var sin = MathF.Sin(rad);
+        var dx = tx + 0.5f - Center.X;
+        var dy = ty + 0.5f - Center.Y;
+        var lx = Center.X + dx * cos - dy * sin;
+        var ly = Center.Y + dx * sin + dy * cos;
+
         if (IsHorizontal)
         {
-            if (tx < MinTileX || tx > MaxTileX)
+            if (lx < MinTileX || lx > MaxTileX + 1f)
                 return false;
 
-            var shift = ComputeShift(tx - MinTileX, MaxTileX - MinTileX);
-            return ty >= MinTileY + shift && ty <= MaxTileY + shift;
+            var shift = ComputeShiftFloat(lx - MinTileX - 0.5f, MaxTileX - MinTileX);
+            return ly >= MinTileY + shift && ly <= MaxTileY + 1f + shift;
         }
         else
         {
-            if (ty < MinTileY || ty > MaxTileY)
+            if (ly < MinTileY || ly > MaxTileY + 1f)
                 return false;
 
-            var shift = ComputeShift(ty - MinTileY, MaxTileY - MinTileY);
-            return tx >= MinTileX + shift && tx <= MaxTileX + shift;
+            var shift = ComputeShiftFloat(ly - MinTileY - 0.5f, MaxTileY - MinTileY);
+            return lx >= MinTileX + shift && lx <= MaxTileX + 1f + shift;
         }
     }
 
     private int ComputeShift(int offset, int span)
     {
+        return (int) MathF.Round(ComputeShiftFloat(offset, span));
+    }
+
+    private float ComputeShiftFloat(float offset, int span)
+    {
         if (span <= 1 || MathF.Abs(ArchOffsetTiles) < 0.01f)
-            return 0;
+            return 0f;
 
         // Raised-cosine bell restricted strictly to the middle of the span so both ends stay straight.
-        var t = Math.Clamp((float) offset / span, 0f, 1f);
+        var t = Math.Clamp(offset / span, 0f, 1f);
         const float halfWindow = 0.28f;
         var u = (t - 0.5f) / halfWindow;
         if (MathF.Abs(u) >= 1f)
-            return 0;
+            return 0f;
 
         var bell = 0.5f * (1f + MathF.Cos(u * MathF.PI));
-        return (int) MathF.Round(bell * ArchOffsetTiles);
+        return bell * ArchOffsetTiles;
+    }
+
+    public static Vector2 RotatePoint(Vector2 pt, Vector2 center, float degrees)
+    {
+        if (MathF.Abs(degrees) <= 0.05f)
+            return pt;
+        var rad = degrees * (MathF.PI / 180f);
+        var cos = MathF.Cos(rad);
+        var sin = MathF.Sin(rad);
+        var dx = pt.X - center.X;
+        var dy = pt.Y - center.Y;
+        return new Vector2(center.X + dx * cos - dy * sin, center.Y + dx * sin + dy * cos);
+    }
+
+    public static Box2 ComputeRotatedAabb(Box2 localBox, Vector2 center, float degrees)
+    {
+        if (MathF.Abs(degrees) <= 0.05f)
+            return localBox;
+        var c0 = RotatePoint(new Vector2(localBox.Left, localBox.Bottom), center, degrees);
+        var c1 = RotatePoint(new Vector2(localBox.Right, localBox.Bottom), center, degrees);
+        var c2 = RotatePoint(new Vector2(localBox.Right, localBox.Top), center, degrees);
+        var c3 = RotatePoint(new Vector2(localBox.Left, localBox.Top), center, degrees);
+        var min = Vector2.Min(Vector2.Min(c0, c1), Vector2.Min(c2, c3));
+        var max = Vector2.Max(Vector2.Max(c0, c1), Vector2.Max(c2, c3));
+        return new Box2(min, max);
     }
 }
 
@@ -87,11 +174,21 @@ public readonly record struct MedievalRiverSegment(
 public readonly record struct MedievalWorldGenZone(
     Box2 Bounds,
     bool IsEllipse = false,
-    string Name = "")
+    string Name = "",
+    float RotationDegrees = 0f)
 {
+    public Box2 GetWorldAabb()
+    {
+        return MedievalBridgePlacement.ComputeRotatedAabb(Bounds, Bounds.Center, RotationDegrees);
+    }
+
     public bool Contains(Vector2 point)
     {
-        if (!Bounds.Contains(point))
+        var p = MathF.Abs(RotationDegrees) > 0.05f
+            ? MedievalBridgePlacement.RotatePoint(point, Bounds.Center, -RotationDegrees)
+            : point;
+
+        if (!Bounds.Contains(p))
             return false;
         if (!IsEllipse)
             return true;
@@ -103,36 +200,79 @@ public readonly record struct MedievalWorldGenZone(
 
         var cx = (Bounds.Left + Bounds.Right) * 0.5f;
         var cy = (Bounds.Bottom + Bounds.Top) * 0.5f;
-        var dx = (point.X - cx) / rx;
-        var dy = (point.Y - cy) / ry;
+        var dx = (p.X - cx) / rx;
+        var dy = (p.Y - cy) / ry;
         return dx * dx + dy * dy <= 1f;
     }
 
     public bool Intersects(Box2 box)
     {
-        if (!Bounds.Intersects(box))
+        if (MathF.Abs(RotationDegrees) <= 0.05f)
+        {
+            if (!Bounds.Intersects(box))
+                return false;
+            if (!IsEllipse)
+                return true;
+
+            var rx = Bounds.Width * 0.5f;
+            var ry = Bounds.Height * 0.5f;
+            if (rx <= 0.001f || ry <= 0.001f)
+                return false;
+
+            var cx = (Bounds.Left + Bounds.Right) * 0.5f;
+            var cy = (Bounds.Bottom + Bounds.Top) * 0.5f;
+            var nearX = Math.Clamp(cx, box.Left, box.Right);
+            var nearY = Math.Clamp(cy, box.Bottom, box.Top);
+            var dx = (nearX - cx) / rx;
+            var dy = (nearY - cy) / ry;
+            return dx * dx + dy * dy <= 1f;
+        }
+
+        // Exact world-AABB rejection, then separating-axis test on the zone's local axes.
+        var center = Bounds.Center;
+        var worldAabb = GetWorldAabb();
+        if (!worldAabb.Intersects(box))
             return false;
+
+        var rad = -RotationDegrees * (MathF.PI / 180f);
+        var cos = MathF.Cos(rad);
+        var sin = MathF.Sin(rad);
+        Vector2 ToLocal(float x, float y)
+        {
+            var dx = x - center.X;
+            var dy = y - center.Y;
+            return new Vector2(center.X + dx * cos - dy * sin, center.Y + dx * sin + dy * cos);
+        }
+
+        var b0 = ToLocal(box.Left, box.Bottom);
+        var b1 = ToLocal(box.Right, box.Bottom);
+        var b2 = ToLocal(box.Right, box.Top);
+        var b3 = ToLocal(box.Left, box.Top);
+        var lMin = Vector2.Min(Vector2.Min(b0, b1), Vector2.Min(b2, b3));
+        var lMax = Vector2.Max(Vector2.Max(b0, b1), Vector2.Max(b2, b3));
+        var localBox = new Box2(lMin, lMax);
+        if (!Bounds.Intersects(localBox))
+            return false;
+
         if (!IsEllipse)
             return true;
 
-        var rx = Bounds.Width * 0.5f;
-        var ry = Bounds.Height * 0.5f;
-        if (rx <= 0.001f || ry <= 0.001f)
+        // Conservative ellipse check in local frame (accepts if local AABB of box hits ellipse).
+        var erx = Bounds.Width * 0.5f;
+        var ery = Bounds.Height * 0.5f;
+        if (erx <= 0.001f || ery <= 0.001f)
             return false;
-
-        var cx = (Bounds.Left + Bounds.Right) * 0.5f;
-        var cy = (Bounds.Bottom + Bounds.Top) * 0.5f;
-        var nearX = Math.Clamp(cx, box.Left, box.Right);
-        var nearY = Math.Clamp(cy, box.Bottom, box.Top);
-        var dx = (nearX - cx) / rx;
-        var dy = (nearY - cy) / ry;
-        return dx * dx + dy * dy <= 1f;
+        var enx = Math.Clamp(center.X, localBox.Left, localBox.Right);
+        var eny = Math.Clamp(center.Y, localBox.Bottom, localBox.Top);
+        var edx = (enx - center.X) / erx;
+        var edy = (eny - center.Y) / ery;
+        return edx * edx + edy * edy <= 1f;
     }
 
     public MedievalWorldGenZone Expanded(float pad)
     {
         var p = new Vector2(pad, pad);
-        return new MedievalWorldGenZone(new Box2(Bounds.BottomLeft - p, Bounds.TopRight + p), IsEllipse, Name);
+        return new MedievalWorldGenZone(new Box2(Bounds.BottomLeft - p, Bounds.TopRight + p), IsEllipse, Name, RotationDegrees);
     }
 }
 

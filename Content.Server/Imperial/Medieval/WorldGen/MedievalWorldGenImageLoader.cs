@@ -15,7 +15,8 @@ public static class MedievalWorldGenImageLoader
     public static MedievalWorldGenImageMaps? LoadFromResources(
         IResourceManager res,
         MedievalWorldGenConfigPrototype config,
-        ISawmill? log = null)
+        ISawmill? log = null,
+        IReadOnlyList<MedievalRoadTypeData>? roadTypes = null)
     {
         var hasAnyAmbient = false;
         for (var i = 0; i < config.AmbientLayers.Count; i++)
@@ -69,10 +70,11 @@ public static class MedievalWorldGenImageLoader
         }
 
         byte[]? roads = null;
+        byte[]? roadTypeMap = null;
         int roadW = 0, roadH = 0;
         if (!string.IsNullOrWhiteSpace(config.RoadMaskPath))
         {
-            if (TryLoadGrayscale(res, config.RoadMaskPath, transparentValue: 0, log, out roads, out roadW, out roadH))
+            if (TryLoadRoadMask(res, config.RoadMaskPath, roadTypes, log, out roads, out roadTypeMap, out roadW, out roadH))
                 log?.Info($"Loaded road mask '{config.RoadMaskPath}' ({roadW}x{roadH}).");
         }
 
@@ -110,6 +112,7 @@ public static class MedievalWorldGenImageLoader
             RiverWidth = riverW,
             RiverHeight = riverH,
             RoadMask = roads,
+            RoadTypeMap = roadTypeMap,
             RoadWidth = roadW,
             RoadHeight = roadH,
             AmbientMasks = ambientMasks,
@@ -176,6 +179,82 @@ public static class MedievalWorldGenImageLoader
         catch (Exception ex)
         {
             log?.Error($"Failed to load WorldGen image '{resPath}': {ex.Message}");
+            return false;
+        }
+    }
+
+    private static bool TryLoadRoadMask(
+        IResourceManager res,
+        string rawPath,
+        IReadOnlyList<MedievalRoadTypeData>? roadTypes,
+        ISawmill? log,
+        out byte[]? maskData,
+        out byte[]? typeData,
+        out int width,
+        out int height)
+    {
+        maskData = null;
+        typeData = null;
+        width = 0;
+        height = 0;
+        var resPath = NormalizePath(rawPath);
+        if (!res.ContentFileExists(resPath))
+        {
+            log?.Warning($"WorldGen road mask not found: {resPath}");
+            return false;
+        }
+
+        try
+        {
+            (byte ByteId, byte R, byte G, byte B)[] palette;
+            if (roadTypes != null && roadTypes.Count > 0)
+            {
+                var palList = new List<(byte, byte, byte, byte)>(roadTypes.Count);
+                for (var i = 0; i < roadTypes.Count; i++)
+                {
+                    var rt = roadTypes[i];
+                    if (rt.ByteId != 0 && rt.ByteId != byte.MaxValue)
+                        palList.Add((rt.ByteId, rt.R, rt.G, rt.B));
+                }
+                palette = palList.ToArray();
+            }
+            else
+            {
+                palette = Array.Empty<(byte, byte, byte, byte)>();
+            }
+
+            using var stream = res.ContentFileRead(resPath);
+            using var img = Image.Load<Rgba32>(stream);
+            var w = img.Width;
+            var h = img.Height;
+            var mask = new byte[w * h];
+            var types = new byte[w * h];
+
+            img.ProcessPixelRows(accessor =>
+            {
+                for (var y = 0; y < h; y++)
+                {
+                    var row = accessor.GetRowSpan(y);
+                    var dst = y * w;
+                    for (var x = 0; x < w; x++)
+                    {
+                        var p = row[x];
+                        var (m, t) = MedievalWorldGenImageMaps.DecodeRoadPixel(p.R, p.G, p.B, p.A, palette);
+                        mask[dst + x] = m;
+                        types[dst + x] = t;
+                    }
+                }
+            });
+
+            maskData = mask;
+            typeData = types;
+            width = w;
+            height = h;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            log?.Error($"Failed to load WorldGen road mask '{resPath}': {ex.Message}");
             return false;
         }
     }

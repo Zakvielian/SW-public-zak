@@ -51,6 +51,13 @@ public sealed class MedievalWorldGenImageMaps
         new(MedievalWorldGenBiome.Badlands, 176, 114, 72, "#b07248", "Пустоши")
     ];
 
+    /// <summary>
+    /// Optional runtime-registered custom biome slots (byte IDs 16..254) used by SPWorldGen
+    /// so mappers can add/remove extra biome slots beyond the 15 base enum values.
+    /// Empty by default on the SS14 server.
+    /// </summary>
+    public static MedievalBiomePaletteEntry[] CustomBiomePalette = Array.Empty<MedievalBiomePaletteEntry>();
+
     public byte[]? ContinentMask { get; init; }
     public int MaskWidth { get; init; }
     public int MaskHeight { get; init; }
@@ -68,6 +75,7 @@ public sealed class MedievalWorldGenImageMaps
     public int RiverHeight { get; init; }
 
     public byte[]? RoadMask { get; init; }
+    public byte[]? RoadTypeMap { get; init; }
     public int RoadWidth { get; init; }
     public int RoadHeight { get; init; }
 
@@ -118,6 +126,21 @@ public sealed class MedievalWorldGenImageMaps
             }
         }
 
+        var custom = CustomBiomePalette;
+        for (var i = 0; i < custom.Length; i++)
+        {
+            var e = custom[i];
+            var dr = r - e.R;
+            var dg = g - e.G;
+            var db = b - e.B;
+            var d = dr * dr + dg * dg + db * db;
+            if (d < bestDist)
+            {
+                bestDist = d;
+                bestBiome = (byte) e.Biome;
+            }
+        }
+
         return bestBiome;
     }
 
@@ -130,6 +153,13 @@ public sealed class MedievalWorldGenImageMaps
         {
             if ((byte) BiomePalette[i].Biome == biomeByte)
                 return (BiomePalette[i].R, BiomePalette[i].G, BiomePalette[i].B, 255);
+        }
+
+        var custom = CustomBiomePalette;
+        for (var i = 0; i < custom.Length; i++)
+        {
+            if ((byte) custom[i].Biome == biomeByte)
+                return (custom[i].R, custom[i].G, custom[i].B, 255);
         }
 
         return (0, 0, 0, 0);
@@ -178,6 +208,79 @@ public sealed class MedievalWorldGenImageMaps
             return 0f;
 
         return SampleGrayBilinear(RiverMask!, RiverWidth, RiverHeight, rel, radius);
+    }
+
+    /// <summary>
+    /// Decodes an RGBA pixel from road_mask.png into (maskStrength 0..255, roadTypeByteId 0..254).
+    /// Supports both legacy grayscale white masks (typeId = 0 -> Config.RoadTile) and colored road types.
+    /// </summary>
+    public static (byte Mask, byte TypeId) DecodeRoadPixel(
+        byte r, byte g, byte b, byte a,
+        ReadOnlySpan<(byte ByteId, byte R, byte G, byte B)> palette)
+    {
+        if (a < 16)
+            return (0, 0);
+
+        var maxC = Math.Max(r, Math.Max(g, b));
+        var minC = Math.Min(r, Math.Min(g, b));
+        if (maxC < 16)
+            return (0, 0);
+
+        if (palette.Length > 0)
+        {
+            var isNearWhite = minC >= 232;
+            var bestDist = int.MaxValue;
+            byte bestId = 0;
+            for (var i = 0; i < palette.Length; i++)
+            {
+                var e = palette[i];
+                var dr = r - e.R;
+                var dg = g - e.G;
+                var db = b - e.B;
+                var d = dr * dr + dg * dg + db * db;
+                if (d < bestDist)
+                {
+                    bestDist = d;
+                    bestId = e.ByteId;
+                }
+            }
+
+            if (bestDist <= 42 * 42 && !isNearWhite)
+                return (a, bestId);
+
+            // Strongly colored pixels (even slightly darkened/anti-aliased) snap to the closest road type.
+            if (maxC - minC >= 22 && maxC >= 36)
+                return (a, bestId);
+        }
+
+        var lum = 0.299f * r + 0.587f * g + 0.114f * b;
+        var m = (byte) Math.Clamp(MathF.Round(lum * (a / 255f)), 0f, 255f);
+        return (m, 0);
+    }
+
+    /// <summary>
+    /// Samples RoadTypeMap (nearest pixel so road type IDs never interpolate across borders).
+    /// Returns true if a non-zero custom road type ID is stored at <paramref name="rel"/>.
+    /// </summary>
+    public bool TrySampleRoadTypeRaw(Vector2 rel, float radius, out byte typeId)
+    {
+        typeId = 0;
+        if (RoadTypeMap == null || RoadWidth <= 0 || RoadHeight <= 0 || radius <= 0.1f)
+            return false;
+
+        var u = (rel.X / radius) * 0.5f + 0.5f;
+        var v = 0.5f - (rel.Y / radius) * 0.5f;
+        if (u < 0f || u > 1f || v < 0f || v > 1f)
+            return false;
+
+        var px = Math.Clamp((int) MathF.Round(u * (RoadWidth - 1)), 0, RoadWidth - 1);
+        var py = Math.Clamp((int) MathF.Round(v * (RoadHeight - 1)), 0, RoadHeight - 1);
+        var raw = RoadTypeMap[py * RoadWidth + px];
+        if (raw == 0)
+            return false;
+
+        typeId = raw;
+        return true;
     }
 
     /// <summary>

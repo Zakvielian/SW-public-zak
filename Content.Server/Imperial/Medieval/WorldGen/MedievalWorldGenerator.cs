@@ -97,6 +97,11 @@ public sealed class MedievalWorldGenerator
     private readonly List<MedievalRoadSegment> _roadSegments = new();
     private readonly List<MedievalRoadEdgeInfo> _roadEdges = new();
     private readonly List<MedievalBridgePlacement> _bridges = new();
+    private readonly List<MedievalBridgeOverrideData> _bridgeOverrides = new();
+    private readonly List<MedievalRoadTypeData> _roadTypes = new();
+    private readonly Dictionary<byte, MedievalRoadTypeData> _roadTypeByByte = new();
+    private readonly Dictionary<string, float> _editorZoneRotations = new(StringComparer.Ordinal);
+    private readonly Dictionary<Vector2i, MedievalBridgeKind> _paintedBridgeKinds = new();
     private readonly List<MedievalWorldGenZone> _configStaticZones = new();
     private readonly List<MedievalWorldGenZone> _runtimeStaticZones = new();
     private readonly List<MedievalWorldGenZone> _staticChunkZones = new();
@@ -246,8 +251,87 @@ public sealed class MedievalWorldGenerator
         for (var i = 0; i < Config.CoverageZones.Count; i++)
         {
             var cz = Config.CoverageZones[i];
-            var pts = ComputeCoveragePlacements(cz, cz.AvoidWater ? IsTileWaterForCoverage : null);
+            var rot = ResolveCoverageRotation(cz, i);
+            Func<Vector2i, bool>? isBlocked = cz.AvoidWater ? IsTileWaterForCoverage : null;
+            var pts = ComputeCoveragePlacements(cz, isBlocked, rot);
             _coveragePlacements.Add((cz, pts));
+        }
+    }
+
+    private float ResolveCoverageRotation(MedievalCoverageZoneEntry cz, int index)
+    {
+        if (!string.IsNullOrWhiteSpace(cz.Id) && _editorZoneRotations.TryGetValue(cz.Id.Trim(), out var rById))
+            return rById;
+        if (!string.IsNullOrWhiteSpace(cz.Name) && _editorZoneRotations.TryGetValue($"cov:{cz.Name.Trim()}", out var rByName))
+            return rByName;
+        if (_editorZoneRotations.TryGetValue($"cov:{index}", out var rByIdx))
+            return rByIdx;
+        return 0f;
+    }
+
+    private float ResolveZoneRotation(MedievalWorldZoneEntry entry, string prefix, int index)
+    {
+        if (!string.IsNullOrWhiteSpace(entry.Id) && _editorZoneRotations.TryGetValue(entry.Id.Trim(), out var rById))
+            return rById;
+        if (!string.IsNullOrWhiteSpace(entry.Name) && _editorZoneRotations.TryGetValue($"{prefix}:{entry.Name.Trim()}", out var rByName))
+            return rByName;
+        if (_editorZoneRotations.TryGetValue($"{prefix}:{index}", out var rByIdx))
+            return rByIdx;
+        return 0f;
+    }
+
+    public void SetEditorZoneRotations(IReadOnlyDictionary<string, float>? rotations)
+    {
+        _editorZoneRotations.Clear();
+        if (rotations != null)
+        {
+            foreach (var (k, v) in rotations)
+            {
+                if (!string.IsNullOrWhiteSpace(k) && MathF.Abs(v) > 0.05f)
+                    _editorZoneRotations[k.Trim()] = v;
+            }
+        }
+
+        _configStaticZones.Clear();
+        for (var i = 0; i < Config.StaticZones.Count; i++)
+        {
+            var z = Config.StaticZones[i];
+            if (TryCreateZone(z, out var zone, ResolveZoneRotation(z, "zone", i)))
+                _configStaticZones.Add(zone);
+        }
+
+        _configRiverExclusions.Clear();
+        for (var i = 0; i < Config.RiverExclusionZones.Count; i++)
+        {
+            var z = Config.RiverExclusionZones[i];
+            if (TryCreateZone(z, out var zone, ResolveZoneRotation(z, "excl", i)))
+                _configRiverExclusions.Add(zone);
+        }
+
+        RebuildMergedZones();
+    }
+
+    public void SetBridgeOverrides(IReadOnlyList<MedievalBridgeOverrideData>? overrides)
+    {
+        _bridgeOverrides.Clear();
+        if (overrides != null)
+            _bridgeOverrides.AddRange(overrides);
+    }
+
+    public void SetRoadTypes(IReadOnlyList<MedievalRoadTypeData>? roadTypes)
+    {
+        _roadTypes.Clear();
+        _roadTypeByByte.Clear();
+        if (roadTypes == null)
+            return;
+
+        for (var i = 0; i < roadTypes.Count; i++)
+        {
+            var rt = roadTypes[i];
+            if (rt.ByteId == 0 || rt.ByteId == byte.MaxValue)
+                continue;
+            _roadTypes.Add(rt);
+            _roadTypeByByte[rt.ByteId] = rt;
         }
     }
 
@@ -736,7 +820,8 @@ public sealed class MedievalWorldGenerator
     /// </summary>
     public static List<Vector2i> ComputeCoveragePlacements(
         MedievalCoverageZoneEntry zone,
-        Func<Vector2i, bool>? isBlocked = null)
+        Func<Vector2i, bool>? isBlocked = null,
+        float rotationDegrees = 0f)
     {
         var result = new List<Vector2i>();
         var minX = MathF.Min(zone.MinX, zone.MaxX);
@@ -754,7 +839,8 @@ public sealed class MedievalWorldGenerator
         var cy = (minY + maxY) * 0.5f;
         var rx = w * 0.5f;
         var ry = h * 0.5f;
-        var shape = new MedievalWorldGenZone(new Box2(minX, minY, maxX, maxY), isEllipse, zone.Name ?? string.Empty);
+        var center = new Vector2(cx, cy);
+        var shape = new MedievalWorldGenZone(new Box2(minX, minY, maxX, maxY), isEllipse, zone.Name ?? string.Empty, rotationDegrees);
 
         // Single centered emitter covers the whole zone if it already fits inside one circle.
         var maxExtent = isEllipse ? MathF.Max(rx, ry) : MathF.Sqrt(rx * rx + ry * ry);
@@ -776,12 +862,21 @@ public sealed class MedievalWorldGenerator
             for (var sx = minX + sampleStep * 0.5f; sx <= maxX; sx += sampleStep)
             {
                 var p = new Vector2(sx, sy);
-                if (!shape.Contains(p))
+                if (!unrotatedShapeContains(p))
                     continue;
-                if (isBlocked != null && isBlocked(new Vector2i((int) MathF.Floor(sx), (int) MathF.Floor(sy))))
+                var wp = MedievalBridgePlacement.RotatePoint(p, center, rotationDegrees);
+                if (isBlocked != null && isBlocked(new Vector2i((int) MathF.Floor(wp.X), (int) MathF.Floor(wp.Y))))
                     continue;
-                samplePts.Add(p);
+                samplePts.Add(wp);
             }
+        }
+
+        bool unrotatedShapeContains(Vector2 lp)
+        {
+            if (!isEllipse) return true;
+            var dx = (lp.X - cx) / rx;
+            var dy = (lp.Y - cy) / ry;
+            return dx * dx + dy * dy <= 1f;
         }
 
         if (samplePts.Count == 0)
@@ -802,23 +897,24 @@ public sealed class MedievalWorldGenerator
 
         for (var row = -halfRows; row <= halfRows && candidates.Count < maxCandidates; row++)
         {
-            var py = cy + row * dy;
+            var lpy = cy + row * dy;
             var xOff = (Math.Abs(row) & 1) == 1 ? dx * 0.5f : 0f;
             for (var col = -halfCols; col <= halfCols && candidates.Count < maxCandidates; col++)
             {
-                var px = cx + col * dx + xOff;
-                var p = new Vector2(px, py);
+                var lpx = cx + col * dx + xOff;
+                var lp = new Vector2(lpx, lpy);
+                var p = MedievalBridgePlacement.RotatePoint(lp, center, rotationDegrees);
                 var inside = shape.Contains(p);
                 if (!inside)
                 {
                     // Skip outside candidates that don't actually cover any sample inside the zone.
-                    var nearX = Math.Clamp(px, minX, maxX);
-                    var nearY = Math.Clamp(py, minY, maxY);
-                    if (Vector2.DistanceSquared(p, new Vector2(nearX, nearY)) > rSq)
+                    var nearX = Math.Clamp(lpx, minX, maxX);
+                    var nearY = Math.Clamp(lpy, minY, maxY);
+                    if (Vector2.DistanceSquared(lp, new Vector2(nearX, nearY)) > rSq)
                         continue;
                 }
 
-                if (isBlocked != null && isBlocked(new Vector2i((int) MathF.Floor(px), (int) MathF.Floor(py))))
+                if (isBlocked != null && isBlocked(new Vector2i((int) MathF.Floor(p.X), (int) MathF.Floor(p.Y))))
                     continue;
 
                 var coversAny = false;
@@ -968,7 +1064,7 @@ public sealed class MedievalWorldGenerator
         return false;
     }
 
-    private static bool TryCreateZone(MedievalWorldZoneEntry entry, out MedievalWorldGenZone zone)
+    private static bool TryCreateZone(MedievalWorldZoneEntry entry, out MedievalWorldGenZone zone, float rotationDegrees = 0f)
     {
         var minX = MathF.Min(entry.MinX, entry.MaxX);
         var maxX = MathF.Max(entry.MinX, entry.MaxX);
@@ -983,7 +1079,8 @@ public sealed class MedievalWorldGenerator
         zone = new MedievalWorldGenZone(
             new Box2(minX, minY, maxX, maxY),
             entry.Shape == MedievalZoneShape.Ellipse,
-            entry.Name ?? string.Empty);
+            entry.Name ?? string.Empty,
+            rotationDegrees);
         return true;
     }
 
@@ -999,7 +1096,7 @@ public sealed class MedievalWorldGenerator
 
         _riverExclusionZones.Clear();
         for (var i = 0; i < _riverExclusionZoneShapes.Count; i++)
-            _riverExclusionZones.Add(_riverExclusionZoneShapes[i].Bounds);
+            _riverExclusionZones.Add(_riverExclusionZoneShapes[i].GetWorldAabb());
     }
 
     public bool IsInsideStaticOrExclusionZone(Vector2 worldPos)
@@ -1063,65 +1160,12 @@ public sealed class MedievalWorldGenerator
             AddDistinctKeyedNode(nodes, keyToIndex, new Vector2(rt.X, rt.Y), key, 1f);
         }
 
-        if (nodes.Count == 0 && Config.GenerateDefaultRoadLoop)
-        {
-            const int loopPoints = 8;
-            for (var i = 0; i < loopPoints; i++)
-            {
-                var angle = (MathF.Tau * i) / loopPoints;
-                var dir = new Vector2(MathF.Cos(angle), MathF.Sin(angle));
-                var shoreR = ComputeShorelineRadius(dir);
-                var jitter = 0.45f + 0.25f * Hash01(Seed, i, 77, 1);
-                nodes.Add((WorldOrigin + dir * MathF.Max(20f, shoreR * jitter), string.Empty));
-            }
-
-            nodes.Add((WorldOrigin, string.Empty));
-        }
-        else if (nodes.Count == 1 && Config.GenerateDefaultRoadLoop)
-        {
-            var hub = nodes[0].Pos;
-            var ringRadius = MathF.Max(48f, _maxLandRadius * 0.38f);
-            for (var i = 0; i < 4; i++)
-            {
-                var angle = (MathF.Tau * i) / 4f + 0.4f;
-                nodes.Add((hub + new Vector2(MathF.Cos(angle), MathF.Sin(angle)) * ringRadius, string.Empty));
-            }
-        }
-
         var edges = new List<MedievalRoadEdgeInfo>();
-        if (Config.EnableRoads && nodes.Count >= 2)
+        if (Config.EnableRoads && nodes.Count >= 2 && Config.RoadLinks.Count > 0)
         {
-            var blocked = new HashSet<(string, string)>();
-            for (var i = 0; i < Config.BlockedRoadLinks.Count; i++)
-            {
-                var bl = Config.BlockedRoadLinks[i];
-                if (!string.IsNullOrWhiteSpace(bl.From) && !string.IsNullOrWhiteSpace(bl.To))
-                    blocked.Add(MakeEdgePair(bl.From.Trim(), bl.To.Trim()));
-            }
-
             var addedPairs = new HashSet<(int, int)>();
-            var parent = new int[nodes.Count];
-            for (var i = 0; i < parent.Length; i++) parent[i] = i;
 
-            int FindRoot(int x)
-            {
-                while (parent[x] != x)
-                {
-                    parent[x] = parent[parent[x]];
-                    x = parent[x];
-                }
-                return x;
-            }
-
-            void Union(int x, int y)
-            {
-                var rx = FindRoot(x);
-                var ry = FindRoot(y);
-                if (rx != ry)
-                    parent[rx] = ry;
-            }
-
-            // 1a) Apply explicit manual road links first so MST reuses them instead of doubling edges.
+            // Strictly honor explicit mapper-authored road links only (no automatic MST/loop linking).
             for (var i = 0; i < Config.RoadLinks.Count; i++)
             {
                 var link = Config.RoadLinks[i];
@@ -1137,37 +1181,6 @@ public sealed class MedievalWorldGenerator
                     continue;
 
                 edges.Add(new MedievalRoadEdgeInfo(nodes[ia].Key, nodes[ib].Key, nodes[ia].Pos, nodes[ib].Pos, IsManual: true));
-                Union(ia, ib);
-            }
-
-            // 1b) Kruskal MST for remaining unconnected components, strictly skipping broken/blocked edges.
-            var candidates = new List<(int A, int B, float DistSq)>();
-            for (var i = 0; i < nodes.Count; i++)
-            {
-                for (var j = i + 1; j < nodes.Count; j++)
-                {
-                    if (addedPairs.Contains((i, j)))
-                        continue;
-
-                    var ka = nodes[i].Key;
-                    var kb = nodes[j].Key;
-                    if (!string.IsNullOrEmpty(ka) && !string.IsNullOrEmpty(kb) && blocked.Contains(MakeEdgePair(ka, kb)))
-                        continue;
-
-                    candidates.Add((i, j, Vector2.DistanceSquared(nodes[i].Pos, nodes[j].Pos)));
-                }
-            }
-
-            candidates.Sort(static (x, y) => x.DistSq.CompareTo(y.DistSq));
-            for (var ci = 0; ci < candidates.Count; ci++)
-            {
-                var (ia, ib, _) = candidates[ci];
-                if (FindRoot(ia) == FindRoot(ib))
-                    continue;
-
-                Union(ia, ib);
-                addedPairs.Add((ia, ib));
-                edges.Add(new MedievalRoadEdgeInfo(nodes[ia].Key, nodes[ib].Key, nodes[ia].Pos, nodes[ib].Pos, IsManual: false));
             }
         }
 
@@ -1186,9 +1199,10 @@ public sealed class MedievalWorldGenerator
                 ? MedievalBridgeKind.Stone
                 : MedievalBridgeKind.Wood;
 
-            if (Config.EnableBridges && _riverSegments.Count > 0)
+            var hasRiverMask = Config.RiverMaskEnabled && ImageMaps?.HasRiverMask == true;
+            if (Config.EnableBridges && (_riverSegments.Count > 0 || hasRiverMask))
             {
-                var hits = FindAllLineRiverIntersections(a, b, 14f);
+                var hits = FindAllLineWaterCrossings(a, b, 14f);
                 if (hits.Count > 0)
                 {
                     var cur = a;
@@ -1246,6 +1260,157 @@ public sealed class MedievalWorldGenerator
         // 3) Optional legacy periodic bridges along procedural rivers (disabled when BridgesOnlyOnRoadsOrMarkers = true).
         if (Config.EnableBridges && !Config.BridgesOnlyOnRoadsOrMarkers)
             PopulateSpacedRiverBridges(obstacles, minSpacingTiles);
+
+        // 3b) Apply mapper-authored per-bridge overrides (material, orientation, width, arch, rotation, disable).
+        ApplyBridgeOverrides();
+
+        // 4) Cluster painted-road-over-water crossings so every single bridge is 100% Wood OR 100% Stone (no seam splits).
+        RebuildPaintedBridgeClusters();
+    }
+
+    private void RebuildPaintedBridgeClusters()
+    {
+        _paintedBridgeKinds.Clear();
+        if (!Config.EnableBridges || !Config.PaintedRoadAutoBridges || !Config.RoadMaskEnabled || ImageMaps?.HasRoadMask != true)
+            return;
+
+        const int cellSize = 4;
+        var roadThr = Math.Clamp(Config.RoadMaskThreshold, 0.05f, 0.95f);
+        var riverThr = Math.Clamp(Config.RiverMaskThreshold, 0.05f, 0.95f);
+        var hasRiverMask = Config.RiverMaskEnabled && ImageMaps.HasRiverMask;
+        var minCell = (int) MathF.Floor(-_maxLandRadius / cellSize);
+        var maxCell = (int) MathF.Ceiling(_maxLandRadius / cellSize);
+
+        var bridgeCells = new HashSet<Vector2i>();
+        for (var cy = minCell; cy <= maxCell; cy++)
+        {
+            for (var cx = minCell; cx <= maxCell; cx++)
+            {
+                var tx = cx * cellSize + cellSize / 2;
+                var ty = cy * cellSize + cellSize / 2;
+                var rel = new Vector2(tx + 0.5f, ty + 0.5f);
+                if (ImageMaps.SampleRoadMask01(rel, _maxLandRadius) < roadThr)
+                    continue;
+
+                var tile = new Vector2i(tx, ty);
+                var isWaterCell = IsTileWaterForCoverage(tile) ||
+                                  (hasRiverMask && ImageMaps.SampleRiverMask01(rel, _maxLandRadius) >= riverThr);
+                if (isWaterCell)
+                    bridgeCells.Add(new Vector2i(cx, cy));
+            }
+        }
+
+        if (bridgeCells.Count == 0)
+            return;
+
+        var visited = new HashSet<Vector2i>();
+        var queue = new Queue<Vector2i>();
+        var component = new List<Vector2i>();
+
+        foreach (var start in bridgeCells)
+        {
+            if (!visited.Add(start))
+                continue;
+
+            component.Clear();
+            queue.Clear();
+            queue.Enqueue(start);
+            var minX = start.X;
+            var minY = start.Y;
+            var maxX = start.X;
+            var maxY = start.Y;
+
+            while (queue.Count > 0)
+            {
+                var cur = queue.Dequeue();
+                component.Add(cur);
+                if (cur.X < minX || (cur.X == minX && cur.Y < minY))
+                {
+                    minX = cur.X;
+                    minY = cur.Y;
+                }
+                if (cur.X > maxX) maxX = cur.X;
+                if (cur.Y > maxY) maxY = cur.Y;
+
+                for (var oy = -1; oy <= 1; oy++)
+                {
+                    for (var ox = -1; ox <= 1; ox++)
+                    {
+                        if (ox == 0 && oy == 0)
+                            continue;
+                        var nb = new Vector2i(cur.X + ox, cur.Y + oy);
+                        if (bridgeCells.Contains(nb) && visited.Add(nb))
+                            queue.Enqueue(nb);
+                    }
+                }
+            }
+
+            // Honor an explicit Wood/Stone bridge marker inside/near this painted crossing if present.
+            MedievalBridgeKind? forcedKind = null;
+            var bounds = new Box2(minX * cellSize - 12f, minY * cellSize - 12f, (maxX + 1) * cellSize + 12f, (maxY + 1) * cellSize + 12f);
+            for (var i = 0; i < Config.BridgePoints.Count; i++)
+            {
+                var bp = Config.BridgePoints[i];
+                if (bounds.Contains(new Vector2(bp.X, bp.Y)))
+                {
+                    if (bp.Kind == MedievalBridgeMarkerKind.Stone)
+                        forcedKind = MedievalBridgeKind.Stone;
+                    else if (bp.Kind == MedievalBridgeMarkerKind.Wood)
+                        forcedKind = MedievalBridgeKind.Wood;
+                }
+            }
+
+            // Otherwise honor the painted road type's preferred bridge material (e.g. Stone road -> Stone bridge).
+            if (forcedKind == null && _roadTypeByByte.Count > 0)
+            {
+                int stoneVotes = 0, woodVotes = 0;
+                for (var ci = 0; ci < component.Count; ci++)
+                {
+                    var cell = component[ci];
+                    var rel = new Vector2(cell.X * cellSize + cellSize * 0.5f + 0.5f, cell.Y * cellSize + cellSize * 0.5f + 0.5f);
+                    if (ImageMaps.TrySampleRoadTypeRaw(rel, _maxLandRadius, out var rtByte) &&
+                        _roadTypeByByte.TryGetValue(rtByte, out var rt))
+                    {
+                        if (string.Equals(rt.BridgeKind, "Stone", StringComparison.OrdinalIgnoreCase))
+                            stoneVotes++;
+                        else if (string.Equals(rt.BridgeKind, "Wood", StringComparison.OrdinalIgnoreCase))
+                            woodVotes++;
+                    }
+                }
+                if (stoneVotes > woodVotes)
+                    forcedKind = MedievalBridgeKind.Stone;
+                else if (woodVotes > stoneVotes)
+                    forcedKind = MedievalBridgeKind.Wood;
+            }
+
+            var kind = forcedKind ?? (Hash01(Seed, minX, minY, 443) < Config.StoneBridgeChance
+                ? MedievalBridgeKind.Stone
+                : MedievalBridgeKind.Wood);
+
+            for (var i = 0; i < component.Count; i++)
+                _paintedBridgeKinds[component[i]] = kind;
+        }
+    }
+
+    private MedievalBridgeKind ResolvePaintedBridgeKind(Vector2i tile)
+    {
+        var cell = new Vector2i(tile.X >> 2, tile.Y >> 2);
+        if (_paintedBridgeKinds.TryGetValue(cell, out var kind))
+            return kind;
+
+        for (var oy = -1; oy <= 1; oy++)
+        {
+            for (var ox = -1; ox <= 1; ox++)
+            {
+                if (ox == 0 && oy == 0)
+                    continue;
+                if (_paintedBridgeKinds.TryGetValue(new Vector2i(cell.X + ox, cell.Y + oy), out var nbKind))
+                    return nbKind;
+            }
+        }
+
+        // Single consistent fallback if an isolated 1-tile painted bridge missed every cell center.
+        return Config.StoneBridgeChance >= 0.5f ? MedievalBridgeKind.Stone : MedievalBridgeKind.Wood;
     }
 
     private static (string, string) MakeEdgePair(string a, string b)
@@ -1512,9 +1677,32 @@ public sealed class MedievalWorldGenerator
 
         // Perpendicular normal snapped to exact cardinal axis (East-West or North-South) for zero stair-steps!
         var normal = new Vector2(-riverTangent.Y, riverTangent.X);
-        var isHorizontal = MathF.Abs(normal.X) >= MathF.Abs(normal.Y);
+        var preferredHoriz = MathF.Abs(normal.X) >= MathF.Abs(normal.Y);
 
         var deckWidth = Math.Max(3, (int) MathF.Round(Config.BridgeWidth));
+        var kind = forcedKind ?? (Hash01(Seed, cx, cy, 881 + salt) < Config.StoneBridgeChance
+            ? MedievalBridgeKind.Stone
+            : MedievalBridgeKind.Wood);
+
+        // Try preferred cardinal axis first; if a painted/curving crossing spans too wide on that axis, try the orthogonal axis.
+        if (TryBuildBridgeOnAxis(cx, cy, preferredHoriz, deckWidth, salt, obstacles, kind, out bridge))
+            return true;
+
+        return TryBuildBridgeOnAxis(cx, cy, !preferredHoriz, deckWidth, salt, obstacles, kind, out bridge);
+    }
+
+    private bool TryBuildBridgeOnAxis(
+        int cx,
+        int cy,
+        bool isHorizontal,
+        int deckWidth,
+        int salt,
+        List<MedievalWorldGenZone> obstacles,
+        MedievalBridgeKind kind,
+        out MedievalBridgePlacement bridge)
+    {
+        bridge = default;
+        deckWidth = Math.Max(2, deckWidth);
         var halfNeg = deckWidth / 2;
         var halfPos = deckWidth - halfNeg - 1;
         var maxHalfSpan = Math.Max(4, (int) MathF.Floor((BridgeMaxSpanTiles - 2f) * 0.5f));
@@ -1620,19 +1808,182 @@ public sealed class MedievalWorldGenerator
                 return false;
         }
 
-        var kind = forcedKind ?? (Hash01(Seed, cx, cy, 881 + salt) < Config.StoneBridgeChance
-            ? MedievalBridgeKind.Stone
-            : MedievalBridgeKind.Wood);
-
+        var center = (entryA + entryB) * 0.5f;
         var queryBounds = isHorizontal
             ? new Box2(minX - 2, minY - 2 - curvePad, maxX + 3, maxY + 3 + curvePad)
             : new Box2(minX - 2 - curvePad, minY - 2, maxX + 3 + curvePad, maxY + 3);
         bridge = new MedievalBridgePlacement(
             minX, minY, maxX, maxY,
-            (entryA + entryB) * 0.5f,
+            center,
             entryA, entryB,
-            isHorizontal, kind, archOffset, queryBounds);
+            isHorizontal, kind, archOffset, queryBounds,
+            RotationDegrees: 0f,
+            WidthTiles: deckWidth,
+            OverrideId: string.Empty,
+            OrigCenterX: center.X,
+            OrigCenterY: center.Y);
         return true;
+    }
+
+    private void ApplyBridgeOverrides()
+    {
+        if (_bridges.Count == 0)
+            return;
+
+        var usedOverrides = _bridgeOverrides.Count > 0 ? new bool[_bridgeOverrides.Count] : Array.Empty<bool>();
+        const float maxMatchDistSq = 14f * 14f;
+
+        for (var i = _bridges.Count - 1; i >= 0; i--)
+        {
+            var br = _bridges[i];
+            var origCenter = br.Center;
+            var curWidth = br.WidthTiles > 0
+                ? br.WidthTiles
+                : (br.IsHorizontal ? (br.MaxTileY - br.MinTileY + 1) : (br.MaxTileX - br.MinTileX + 1));
+
+            var matchedIdx = -1;
+            var bestSq = maxMatchDistSq;
+            for (var oi = 0; oi < _bridgeOverrides.Count; oi++)
+            {
+                if (usedOverrides[oi])
+                    continue;
+                var ov = _bridgeOverrides[oi];
+                var dSq = Vector2.DistanceSquared(origCenter, new Vector2(ov.AnchorX, ov.AnchorY));
+                if (dSq <= bestSq)
+                {
+                    bestSq = dSq;
+                    matchedIdx = oi;
+                }
+            }
+
+            if (matchedIdx < 0)
+            {
+                _bridges[i] = br with
+                {
+                    WidthTiles = curWidth,
+                    OrigCenterX = origCenter.X,
+                    OrigCenterY = origCenter.Y
+                };
+                continue;
+            }
+
+            usedOverrides[matchedIdx] = true;
+            var m = _bridgeOverrides[matchedIdx];
+            if (m.Disabled)
+            {
+                _bridges.RemoveAt(i);
+                continue;
+            }
+
+            var kind = m.Kind switch
+            {
+                "Wood" => MedievalBridgeKind.Wood,
+                "Stone" => MedievalBridgeKind.Stone,
+                _ => br.Kind
+            };
+
+            var isHoriz = m.Orientation switch
+            {
+                "Horizontal" => true,
+                "Vertical" => false,
+                _ => br.IsHorizontal
+            };
+
+            var width = m.WidthTiles > 0 ? Math.Clamp(m.WidthTiles, 2, 24) : curWidth;
+            var arch = m.ArchOffsetTiles.HasValue ? Math.Clamp(m.ArchOffsetTiles.Value, -12f, 12f) : br.ArchOffsetTiles;
+            var rotDeg = m.RotationDegrees;
+            while (rotDeg > 180f) rotDeg -= 360f;
+            while (rotDeg < -180f) rotDeg += 360f;
+
+            var minX = br.MinTileX;
+            var minY = br.MinTileY;
+            var maxX = br.MaxTileX;
+            var maxY = br.MaxTileY;
+            var cx = (int) MathF.Floor(origCenter.X);
+            var cy = (int) MathF.Floor(origCenter.Y);
+            var halfNeg = width / 2;
+            var halfPos = width - halfNeg - 1;
+
+            if (isHoriz != br.IsHorizontal)
+            {
+                var emptyObs = new List<MedievalWorldGenZone>(0);
+                if (TryBuildBridgeOnAxis(cx, cy, isHoriz, width, 9000 + i, emptyObs, kind, out var rebuilt))
+                {
+                    minX = rebuilt.MinTileX;
+                    minY = rebuilt.MinTileY;
+                    maxX = rebuilt.MaxTileX;
+                    maxY = rebuilt.MaxTileY;
+                    origCenter = rebuilt.Center;
+                }
+                else
+                {
+                    // Keep the mapper's forced orientation by swapping span length around center.
+                    var spanLen = br.IsHorizontal ? (br.MaxTileX - br.MinTileX + 1) : (br.MaxTileY - br.MinTileY + 1);
+                    var halfSpan = spanLen / 2;
+                    var posSpan = spanLen - halfSpan - 1;
+                    if (isHoriz)
+                    {
+                        minX = cx - halfSpan;
+                        maxX = cx + posSpan;
+                        minY = cy - halfNeg;
+                        maxY = cy + halfPos;
+                    }
+                    else
+                    {
+                        minX = cx - halfNeg;
+                        maxX = cx + halfPos;
+                        minY = cy - halfSpan;
+                        maxY = cy + posSpan;
+                    }
+                }
+            }
+            else if (width != curWidth)
+            {
+                if (isHoriz)
+                {
+                    minY = cy - halfNeg;
+                    maxY = cy + halfPos;
+                }
+                else
+                {
+                    minX = cx - halfNeg;
+                    maxX = cx + halfPos;
+                }
+            }
+
+            Vector2 entryA, entryB;
+            if (isHoriz)
+            {
+                entryA = new Vector2(minX + 0.5f, (minY + maxY + 1) * 0.5f);
+                entryB = new Vector2(maxX + 0.5f, (minY + maxY + 1) * 0.5f);
+            }
+            else
+            {
+                entryA = new Vector2((minX + maxX + 1) * 0.5f, minY + 0.5f);
+                entryB = new Vector2((minX + maxX + 1) * 0.5f, maxY + 0.5f);
+            }
+
+            var center = (entryA + entryB) * 0.5f;
+            var rEntryA = MedievalBridgePlacement.RotatePoint(entryA, center, rotDeg);
+            var rEntryB = MedievalBridgePlacement.RotatePoint(entryB, center, rotDeg);
+            var curvePad = (int) MathF.Ceiling(MathF.Abs(arch));
+            var unrotBox = isHoriz
+                ? new Box2(minX, minY - curvePad, maxX + 1, maxY + 1 + curvePad)
+                : new Box2(minX - curvePad, minY, maxX + 1 + curvePad, maxY + 1);
+            var rotAabb = MedievalBridgePlacement.ComputeRotatedAabb(unrotBox, center, rotDeg);
+            var queryBounds = new Box2(rotAabb.Left - 2f, rotAabb.Bottom - 2f, rotAabb.Right + 2f, rotAabb.Top + 2f);
+
+            _bridges[i] = new MedievalBridgePlacement(
+                minX, minY, maxX, maxY,
+                center,
+                rEntryA, rEntryB,
+                isHoriz, kind, arch, queryBounds,
+                RotationDegrees: rotDeg,
+                WidthTiles: width,
+                OverrideId: m.Id ?? string.Empty,
+                OrigCenterX: br.Center.X,
+                OrigCenterY: br.Center.Y);
+        }
     }
 
     private bool IsBridgeSliceWet(int cx, int cy, int sliceOffset, bool isHorizontal, int halfNeg, int halfPos, out bool hitsCoast)
@@ -2741,6 +3092,7 @@ public sealed class MedievalWorldGenerator
         }
 
         // Manual painted RoadMask layer (with optional automatic bridges across painted/procedural rivers & lakes).
+        byte paintedRoadTypeId = 0;
         if (!isBridge && !isRoad && Config.RoadMaskEnabled && ImageMaps?.HasRoadMask == true && coastalLayer != CoastalLayer.DeepOcean)
         {
             var rThr = Math.Clamp(Config.RoadMaskThreshold, 0.05f, 0.95f);
@@ -2752,14 +3104,13 @@ public sealed class MedievalWorldGenerator
                     isBridge = true;
                     isRoad = true;
                     isWater = false;
-                    // Keep each painted bridge crossing coherent (Wood or Stone) using a 32x32 cell hash.
-                    bridgeKind = Hash01(Seed, tileIndices.X >> 5, tileIndices.Y >> 5, 443) < Config.StoneBridgeChance
-                        ? MedievalBridgeKind.Stone
-                        : MedievalBridgeKind.Wood;
+                    // Assign ONE coherent material (Wood or Stone) per connected painted bridge crossing.
+                    bridgeKind = ResolvePaintedBridgeKind(tileIndices);
                 }
                 else if (!isWater && coastalLayer != CoastalLayer.ShallowsEmpty)
                 {
                     isRoad = true;
+                    ImageMaps.TrySampleRoadTypeRaw(rel, _maxLandRadius, out paintedRoadTypeId);
                     paintedRoadEdge = rVal < rThr + 0.14f && Hash01(Seed, tileIndices.X, tileIndices.Y, 9) > 0.55f;
                 }
             }
@@ -2774,8 +3125,19 @@ public sealed class MedievalWorldGenerator
         }
         else if (isRoad)
         {
-            var isEdge = paintedRoadEdge || (distToRoad > Config.RoadWidth * 0.38f && Hash01(Seed, tileIndices.X, tileIndices.Y, 9) > 0.55f);
-            tileId = isEdge ? Config.RoadEdgeTile : Config.RoadTile;
+            var isEdge = distToRoad < float.MaxValue
+                ? (distToRoad > Config.RoadWidth * 0.38f && Hash01(Seed, tileIndices.X, tileIndices.Y, 9) > 0.55f)
+                : paintedRoadEdge;
+            if (paintedRoadTypeId != 0 && _roadTypeByByte.TryGetValue(paintedRoadTypeId, out var rt))
+            {
+                var baseTile = string.IsNullOrWhiteSpace(rt.Tile) ? Config.RoadTile : rt.Tile;
+                var edgeTile = string.IsNullOrWhiteSpace(rt.EdgeTile) ? baseTile : rt.EdgeTile;
+                tileId = isEdge ? edgeTile : baseTile;
+            }
+            else
+            {
+                tileId = isEdge ? Config.RoadEdgeTile : Config.RoadTile;
+            }
         }
         else if (isRiverCoastExit)
         {
@@ -3865,25 +4227,71 @@ public sealed class MedievalWorldGenerator
         return false;
     }
 
-    private List<(Vector2 Hit, Vector2 RiverDir)> FindAllLineRiverIntersections(Vector2 a, Vector2 b, float minSepTiles)
+    private List<(Vector2 Hit, Vector2 RiverDir)> FindAllLineWaterCrossings(Vector2 a, Vector2 b, float minSepTiles)
     {
         var raw = new List<(float T, Vector2 Hit, Vector2 Dir)>();
-        if (_riverSegments.Count == 0)
-            return new List<(Vector2, Vector2)>(0);
 
-        var lineBounds = new Box2(Vector2.Min(a, b), Vector2.Max(a, b));
-        for (var i = 0; i < _riverSegments.Count; i++)
+        // 1) Procedural & authored river vector intersections.
+        if (_riverSegments.Count > 0)
         {
-            var seg = _riverSegments[i];
-            if (!seg.Bounds.Intersects(lineBounds))
-                continue;
+            var lineBounds = new Box2(Vector2.Min(a, b), Vector2.Max(a, b));
+            for (var i = 0; i < _riverSegments.Count; i++)
+            {
+                var seg = _riverSegments[i];
+                if (!seg.Bounds.Intersects(lineBounds))
+                    continue;
 
-            if (!TrySegmentIntersection(a, b, seg.Start, seg.End, out var t, out var pt))
-                continue;
+                if (!TrySegmentIntersection(a, b, seg.Start, seg.End, out var t, out var pt))
+                    continue;
 
-            var d = seg.End - seg.Start;
-            var dir = d.LengthSquared() > 0.0001f ? Vector2.Normalize(d) : Vector2.UnitX;
-            raw.Add((t, pt, dir));
+                var d = seg.End - seg.Start;
+                var dir = d.LengthSquared() > 0.0001f ? Vector2.Normalize(d) : Vector2.UnitX;
+                raw.Add((t, pt, dir));
+            }
+        }
+
+        // 2) Painted RiverMask crossings (rivers & lakes drawn in SPWorldGen on river_mask.png).
+        if (Config.RiverMaskEnabled && ImageMaps?.HasRiverMask == true)
+        {
+            var thr = Math.Clamp(Config.RiverMaskThreshold, 0.05f, 0.95f);
+            var dist = Vector2.Distance(a, b);
+            var steps = Math.Max(2, (int) MathF.Ceiling(dist / 2f));
+            var roadDir = dist > 0.0001f ? (b - a) / dist : Vector2.UnitX;
+            var fallbackRiverDir = new Vector2(-roadDir.Y, roadDir.X);
+
+            var inWater = false;
+            var enterT = 0f;
+            var enterPt = a;
+            for (var s = 0; s <= steps; s++)
+            {
+                var t = (float) s / steps;
+                var pt = Vector2.Lerp(a, b, t);
+                var val = ImageMaps.SampleRiverMask01(pt - WorldOrigin, _maxLandRadius);
+                var wet = val >= thr;
+                if (!inWater && wet)
+                {
+                    inWater = true;
+                    enterT = t;
+                    enterPt = pt;
+                }
+                else if (inWater && !wet)
+                {
+                    inWater = false;
+                    var midT = (enterT + t) * 0.5f;
+                    var mid = (enterPt + pt) * 0.5f;
+                    // Estimate local bank normal via central finite difference on the river mask.
+                    const float eps = 4f;
+                    var gx = ImageMaps.SampleRiverMask01(mid - WorldOrigin + new Vector2(eps, 0f), _maxLandRadius)
+                           - ImageMaps.SampleRiverMask01(mid - WorldOrigin - new Vector2(eps, 0f), _maxLandRadius);
+                    var gy = ImageMaps.SampleRiverMask01(mid - WorldOrigin + new Vector2(0f, eps), _maxLandRadius)
+                           - ImageMaps.SampleRiverMask01(mid - WorldOrigin - new Vector2(0f, eps), _maxLandRadius);
+                    var grad = new Vector2(gx, gy);
+                    var dir = grad.LengthSquared() > 0.0001f
+                        ? Vector2.Normalize(new Vector2(-grad.Y, grad.X))
+                        : fallbackRiverDir;
+                    raw.Add((midT, mid, dir));
+                }
+            }
         }
 
         if (raw.Count == 0)

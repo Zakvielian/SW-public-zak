@@ -1,4 +1,6 @@
+using System.Globalization;
 using System.Numerics;
+using System.Text.Json;
 using Content.Server.Imperial.Medieval.Chunking;
 using Content.Shared.Gravity;
 using Content.Shared.Imperial.Medieval.CartographerTable;
@@ -1338,9 +1340,13 @@ public sealed class MedievalWorldGenSystem : EntitySystem
         var diffusionRadius = comp.BiomeDiffusionRadiusTiles >= 0f ? comp.BiomeDiffusionRadiusTiles : config.BiomeDiffusionRadiusTiles;
         var diffusionStrength = comp.BiomeDiffusionStrength >= 0f ? comp.BiomeDiffusionStrength : config.BiomeDiffusionStrength;
 
-        var imageMaps = MedievalWorldGenImageLoader.LoadFromResources(_res, config, _sawmill);
+        var editorMeta = TryLoadEditorMeta();
+        SyncCustomBiomePalette(editorMeta?.CustomBiomeSlots);
+        var roadTypes = BuildRoadTypeList(editorMeta?.RoadTypes);
 
-        return new MedievalWorldGenerator(
+        var imageMaps = MedievalWorldGenImageLoader.LoadFromResources(_res, config, _sawmill, roadTypes);
+
+        var gen = new MedievalWorldGenerator(
             config,
             comp.Seed,
             comp.WorldOrigin,
@@ -1354,6 +1360,179 @@ public sealed class MedievalWorldGenSystem : EntitySystem
             diffusionRadius,
             diffusionStrength,
             imageMaps);
+
+        if (roadTypes.Count > 0)
+            gen.SetRoadTypes(roadTypes);
+
+        if (editorMeta != null)
+        {
+            var hasRotations = editorMeta.ZoneRotations != null && editorMeta.ZoneRotations.Count > 0;
+            if (hasRotations)
+                gen.SetEditorZoneRotations(editorMeta.ZoneRotations);
+
+            if (editorMeta.BridgeOverrides != null && editorMeta.BridgeOverrides.Count > 0)
+            {
+                var ovs = new List<MedievalBridgeOverrideData>(editorMeta.BridgeOverrides.Count);
+                foreach (var bo in editorMeta.BridgeOverrides)
+                {
+                    if (bo == null || string.IsNullOrWhiteSpace(bo.Id))
+                        continue;
+                    ovs.Add(new MedievalBridgeOverrideData(
+                        bo.Id.Trim(),
+                        bo.X,
+                        bo.Y,
+                        bo.Disabled,
+                        string.IsNullOrWhiteSpace(bo.Kind) ? "Auto" : bo.Kind.Trim(),
+                        string.IsNullOrWhiteSpace(bo.Orientation) ? "Auto" : bo.Orientation.Trim(),
+                        bo.WidthTiles,
+                        bo.ArchOffsetTiles,
+                        bo.RotationDegrees));
+                }
+                gen.SetBridgeOverrides(ovs);
+            }
+
+            if (hasRotations)
+            {
+                gen.RebuildRiverNetwork(Array.Empty<MedievalRiverNodeData>());
+                gen.RebuildCoveragePlacements();
+            }
+
+            if (hasRotations || roadTypes.Count > 0 || (editorMeta.BridgeOverrides != null && editorMeta.BridgeOverrides.Count > 0))
+                gen.RebuildRoadNetwork(Array.Empty<Vector2>());
+        }
+
+        return gen;
+    }
+
+    private sealed class EditorMetaFile
+    {
+        public List<EditorCustomBiomeSlot>? CustomBiomeSlots { get; set; }
+        public List<EditorBridgeOverride>? BridgeOverrides { get; set; }
+        public List<EditorRoadType>? RoadTypes { get; set; }
+        public Dictionary<string, float>? ZoneRotations { get; set; }
+    }
+
+    private sealed class EditorRoadType
+    {
+        public string? Id { get; set; }
+        public byte ByteId { get; set; }
+        public string? Name { get; set; }
+        public string? Tile { get; set; }
+        public string? EdgeTile { get; set; }
+        public string? ColorHex { get; set; }
+        public string? BridgeKind { get; set; }
+    }
+
+    private static List<MedievalRoadTypeData> BuildRoadTypeList(List<EditorRoadType>? raw)
+    {
+        var list = new List<MedievalRoadTypeData>();
+        if (raw == null || raw.Count == 0)
+            return list;
+
+        foreach (var rt in raw)
+        {
+            if (rt == null || string.IsNullOrWhiteSpace(rt.Id) || rt.ByteId == 0 || rt.ByteId == byte.MaxValue)
+                continue;
+            byte r = 140, g = 98, b = 57;
+            var h = (rt.ColorHex ?? string.Empty).Trim().TrimStart('#');
+            if (h.Length == 3)
+                h = $"{h[0]}{h[0]}{h[1]}{h[1]}{h[2]}{h[2]}";
+            if (h.Length == 6 &&
+                byte.TryParse(h.AsSpan(0, 2), NumberStyles.HexNumber, null, out var pr) &&
+                byte.TryParse(h.AsSpan(2, 2), NumberStyles.HexNumber, null, out var pg) &&
+                byte.TryParse(h.AsSpan(4, 2), NumberStyles.HexNumber, null, out var pb))
+            {
+                r = pr; g = pg; b = pb;
+            }
+            list.Add(new MedievalRoadTypeData(
+                rt.Id.Trim(),
+                rt.ByteId,
+                rt.Name ?? string.Empty,
+                string.IsNullOrWhiteSpace(rt.Tile) ? "FloorDirt" : rt.Tile.Trim(),
+                rt.EdgeTile?.Trim() ?? string.Empty,
+                string.IsNullOrWhiteSpace(rt.ColorHex) ? "#8c6239" : rt.ColorHex.Trim(),
+                r, g, b,
+                string.IsNullOrWhiteSpace(rt.BridgeKind) ? "Auto" : rt.BridgeKind.Trim()));
+        }
+        return list;
+    }
+
+    private sealed class EditorCustomBiomeSlot
+    {
+        public string? Id { get; set; }
+        public byte ByteId { get; set; }
+        public string? Label { get; set; }
+        public string? Hex { get; set; }
+    }
+
+    private sealed class EditorBridgeOverride
+    {
+        public string? Id { get; set; }
+        public float X { get; set; }
+        public float Y { get; set; }
+        public bool Disabled { get; set; }
+        public string? Kind { get; set; }
+        public string? Orientation { get; set; }
+        public int WidthTiles { get; set; }
+        public float? ArchOffsetTiles { get; set; }
+        public float RotationDegrees { get; set; }
+    }
+
+    private EditorMetaFile? TryLoadEditorMeta()
+    {
+        var path = new ResPath("/Prototypes/Imperial/Medieval/WorldGen/editor_meta.json");
+        if (!_res.TryContentFileRead(path, out var stream))
+            return null;
+
+        try
+        {
+            using (stream)
+            {
+                return JsonSerializer.Deserialize<EditorMetaFile>(stream, new JsonSerializerOptions
+                {
+                    PropertyNameCaseInsensitive = true
+                });
+            }
+        }
+        catch (Exception ex)
+        {
+            _sawmill.Warning($"Failed to parse {path}: {ex.Message}");
+            return null;
+        }
+    }
+
+    private static void SyncCustomBiomePalette(List<EditorCustomBiomeSlot>? slots)
+    {
+        if (slots == null || slots.Count == 0)
+        {
+            MedievalWorldGenImageMaps.CustomBiomePalette = Array.Empty<MedievalBiomePaletteEntry>();
+            return;
+        }
+
+        var list = new List<MedievalBiomePaletteEntry>(slots.Count);
+        foreach (var s in slots)
+        {
+            if (string.IsNullOrWhiteSpace(s.Id) || s.ByteId < 16 || s.ByteId >= byte.MaxValue)
+                continue;
+            byte r = 91, g = 227, b = 157;
+            var h = (s.Hex ?? string.Empty).Trim().TrimStart('#');
+            if (h.Length == 3)
+                h = $"{h[0]}{h[0]}{h[1]}{h[1]}{h[2]}{h[2]}";
+            if (h.Length == 6 &&
+                byte.TryParse(h.AsSpan(0, 2), NumberStyles.HexNumber, null, out var pr) &&
+                byte.TryParse(h.AsSpan(2, 2), NumberStyles.HexNumber, null, out var pg) &&
+                byte.TryParse(h.AsSpan(4, 2), NumberStyles.HexNumber, null, out var pb))
+            {
+                r = pr; g = pg; b = pb;
+            }
+            list.Add(new MedievalBiomePaletteEntry(
+                (MedievalWorldGenBiome) s.ByteId,
+                r, g, b,
+                string.IsNullOrWhiteSpace(s.Hex) ? "#5be39d" : s.Hex.Trim(),
+                string.IsNullOrWhiteSpace(s.Label) ? s.Id.Trim() : s.Label.Trim()));
+        }
+
+        MedievalWorldGenImageMaps.CustomBiomePalette = list.ToArray();
     }
 
     private static void AddRoadNodeInternal(MedievalWorldGenRuntime runtime, Vector2 localPos)
