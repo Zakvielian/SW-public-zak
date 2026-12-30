@@ -686,7 +686,8 @@ public sealed partial class AdvancedLightAttackVisualSystem : EntitySystem
         var parries = EntityQueryEnumerator<MeleeParryStorageComponent>();
         while (parries.MoveNext(out var user, out var parry))
         {
-            if (parry.VisualEnds > PresentationTime(user, observerTime))
+            var observerNow = PresentationTime(user, observerTime);
+            if (parry.VisualEnds > observerNow || parry.FakeVisualEnds > observerNow)
                 _actors.Add(user);
         }
 
@@ -701,8 +702,10 @@ public sealed partial class AdvancedLightAttackVisualSystem : EntitySystem
                 continue;
 
             var now = PresentationTime(user, observerTime);
-            var parrying = TryComp<MeleeParryStorageComponent>(user, out var parry) &&
-                now >= parry.VisualStarts && now < parry.VisualEnds;
+            var hasParry = TryComp<MeleeParryStorageComponent>(user, out var parry);
+            var realParrying = hasParry && now >= parry!.VisualStarts && now < parry.VisualEnds;
+            var fakeParrying = hasParry && !realParrying && now >= parry!.FakeVisualStarts && now < parry.FakeVisualEnds;
+            var parrying = realParrying || fakeParrying;
             var characterArtwork = _artwork.CharacterArtwork(user);
             TryComp<MedievalBlockStateComponent>(user, out var blockState);
             var guardPower = _blocking.UsesGuardPower(user);
@@ -711,11 +714,13 @@ public sealed partial class AdvancedLightAttackVisualSystem : EntitySystem
             var offBalance = guardPower ? null : GetOffBalanceArc(blockState, now, characterArtwork);
             var guard = parrying || offBalance != null ? null : _blocking.GetVisualGuard(user, now);
             var activation = guard?.Activation;
-            var defenseProgress = parrying
+            var defenseProgress = realParrying
                 ? DefenseProgress(now, parry!.VisualStarts, parry.VisualEnds)
-                : activation is { } block
-                    ? DefenseProgress(now, block.Start, block.End)
-                    : 0f;
+                : fakeParrying
+                    ? DefenseProgress(now, parry!.FakeVisualStarts, parry.FakeVisualEnds)
+                    : activation is { } block
+                        ? DefenseProgress(now, block.Start, block.End)
+                        : 0f;
             var guardWidth = guard?.Width ?? 0;
             var hasAttack = _attacks.TryGetValue(user, out var attack) &&
                 (guardPower || activation == null && offBalance == null);
@@ -738,7 +743,11 @@ public sealed partial class AdvancedLightAttackVisualSystem : EntitySystem
             var xform = Transform(user);
             var (center, heading) = _transform.GetWorldPositionRotation(xform);
             var height = GetBodyHeight(user, sprite);
-            var defenseItem = parrying ? parry!.VisualWeapon : activation?.Item ?? guard?.HeldItem ?? guard?.StanceShield;
+            var defenseItem = realParrying
+                ? parry!.VisualWeapon
+                : fakeParrying
+                    ? parry!.FakeVisualWeapon
+                    : activation?.Item ?? guard?.HeldItem ?? guard?.StanceShield;
 
             var cursor = user == _players.LocalEntity && ShouldDisplayDefenseCursor(user, guardWidth, hasAttack, parrying)
                 ? GetCursorHeading(user, new MapCoordinates(center, xform.MapID))

@@ -668,6 +668,16 @@ public sealed class CombatSkillSequenceSystem : EntitySystem
         RaiseLocalEvent(state.User, new CombatSkillSequenceEndedEvent(action, state.SkillId, used, reason));
     }
 
+    /// <summary>Clears the action cooldown and allows immediate reactivation.</summary>
+    public void ResetCooldown(EntityUid action)
+    {
+        if (!TryComp<CombatSkillSequenceStateComponent>(action, out var state))
+            return;
+        state.NextUse = TimeSpan.Zero;
+        _actions.ClearCooldown(action);
+        Dirty(action, state);
+    }
+
     private void SetCooldown(EntityUid action, CombatSkillSequenceStateComponent state, TimeSpan start, TimeSpan cooldown)
     {
         var end = start + cooldown;

@@ -1,0 +1,20 @@
+- type: entity
+  parent: BaseAction
+  id: ActionCombatSkillRapierFeintT1
+  name: Riposte Feint
+  description: Perform a fake parry. After a real parry, cooldown resets and you can unleash an instant strong thrust within 1.5 seconds.
+  components:
+  - type: Action
+    temporary: false
+    startDelay: false
+    raiseOnUser: true
+    icon: { entity: MedievalRapierIron }
+  - type: TargetAction
+    checkCanAccess: false
+    range: 0
+  - type: WorldTargetAction
+    event: !type:CombatSkillTargetEvent
+  - type: CombatSkillSequence
+    staminaCosts: [8]
+    cooldown: 8
+  - type: RapierFeint

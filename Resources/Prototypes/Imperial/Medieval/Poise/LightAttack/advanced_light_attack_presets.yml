@@ -126,6 +126,9 @@
 
 - type: advancedAttackPreset
   id: Rapier
+  combatSkillComponents:
+  - type: CombatSkill
+    primaryAction: ActionCombatSkillRapierFeintT1
   chargeEnabled: true
   blockProfile: WeaponBlockLight
   lightPenetrates: true

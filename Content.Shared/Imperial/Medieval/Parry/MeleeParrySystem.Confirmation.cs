@@ -31,6 +31,15 @@ public readonly record struct MeleeParryConfirmation(MeleeParryResult Result, Me
 [ByRefEvent]
 public record struct PendingParryCounterattackEvent(EntityUid Defender, bool Waiting = false);
 
+[ByRefEvent]
+public readonly record struct MeleeParrySucceededEvent(
+    EntityUid Defender,
+    EntityUid Attacker,
+    EntityUid DefendingWeapon,
+    EntityUid AttackingWeapon,
+    MeleeParryResult Result,
+    bool LatestAttempt);
+
 [Serializable, NetSerializable]
 public sealed class MeleeParryImpactCueEvent(NetEntity defender, NetEntity weapon, Angle heading,
     TimeSpan parryStart, TimeSpan impact, NetEntity? attacker = null, NetEntity? attackWeapon = null, uint attackId = 0) : EntityEventArgs
@@ -276,6 +285,10 @@ public sealed partial class MeleeParrySystem
 
         ApplySuccessfulParry(user, attacker, attackingWeapon, attackerMelee, defendingWeapon,
             parry, storage, defenderMelee, impact, confirmation.Result, latestAttempt, applyParryLockout);
+        var succeeded = new MeleeParrySucceededEvent(user, attacker, defendingWeapon, attackingWeapon,
+            confirmation.Result, latestAttempt);
+        RaiseLocalEvent(user, ref succeeded);
+        RaiseLocalEvent(defendingWeapon, ref succeeded);
         if (allowParryCounterattack)
             _advanced.ReplaceWithParryCounterattacks(user, attacker);
         RaiseNetworkEvent(new MeleeParryImpactCueEvent(GetNetEntity(user), GetNetEntity(defendingWeapon),

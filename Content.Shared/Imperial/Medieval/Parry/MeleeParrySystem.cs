@@ -442,6 +442,23 @@ namespace Content.Shared.MeleeParry
             return true;
         }
 
+        /// <summary>Plays the parry arc visual and sound without creating any real parry window.</summary>
+        public void PlayFakeParryVisual(EntityUid user, EntityUid weapon, TimeSpan? durationOverride = null)
+        {
+            if (!TryComp<MeleeParryStorageComponent>(user, out var storage) ||
+                !TryComp<MeleeParryComponent>(weapon, out var parry))
+                return;
+
+            var now = _timing.CurTime;
+            var duration = durationOverride ?? GetParryWindows(weapon, parry).Total;
+            storage.FakeVisualWeapon = weapon;
+            storage.FakeVisualStarts = now;
+            storage.FakeVisualEnds = now + duration;
+            Dirty(user, storage);
+
+            _audio.PlayPredicted(parry.ParryWindowSound, Transform(user).Coordinates, user);
+        }
+
         private (TimeSpan Perfect, TimeSpan Total) GetParryWindows(EntityUid weapon, MeleeParryComponent parry)
         {
             var window = parry.ParryWindow;

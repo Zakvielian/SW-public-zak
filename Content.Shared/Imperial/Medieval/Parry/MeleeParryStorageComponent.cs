@@ -21,6 +21,16 @@ public sealed partial class MeleeParryStorageComponent : Component
     [AutoNetworkedField]
     public EntityUid? VisualWeapon;
 
+    /// <summary>Fake parry visual timing, kept separate from real parry checks.</summary>
+    [AutoNetworkedField, AutoPausedField]
+    public TimeSpan FakeVisualStarts;
+
+    [AutoNetworkedField, AutoPausedField]
+    public TimeSpan FakeVisualEnds;
+
+    [AutoNetworkedField]
+    public EntityUid? FakeVisualWeapon;
+
     /// <summary>
     /// Last accepted input, restored with authoritative state during prediction.
     /// The engine's predictive event queue owns timing; this ID only rejects replays.
